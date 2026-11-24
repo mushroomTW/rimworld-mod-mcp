@@ -48,7 +48,8 @@ public sealed class TestEnvironmentPreparer(
         RimWorldPaths paths,
         IReadOnlyList<string> orderedActiveMods,
         string token,
-        SeedConfigFiles seedConfig)
+        SeedConfigFiles seedConfig,
+        bool mute = true)
     {
         var createdLinks = new List<TestLink>();
 
@@ -105,7 +106,7 @@ public sealed class TestEnvironmentPreparer(
             WriteModsConfig(configDirectory, paths.ModsConfig, activeMods, GameVersion.ReadFull(paths.InstallRoot));
             CopyPrefs(configDirectory, paths.PrefsXml);
             SeedConfig(configDirectory, seedConfig, testFolderName);
-            ApplyFullscreen(configDirectory);
+            ApplyTestPrefs(configDirectory, mute);
             WriteBridgeToken(token);
 
             return new PreparedEnvironment(saveData, createdLinks, activeMods, bridgeState);
@@ -300,10 +301,10 @@ public sealed class TestEnvironmentPreparer(
     }
 
     /// <summary>
-    /// 測試場次一律全螢幕。放在 SeedConfig 之後，seed_config 帶進來的 Prefs.xml 也會被改到。
-    /// 只動複本，使用者本人的 Prefs.xml 不受影響。
+    /// 測試場次一律全螢幕，<paramref name="mute"/> 為 true 時再加上靜音。放在 SeedConfig 之後，seed_config 帶進來的 Prefs.xml 也會被改到。
+    /// 只動複本，使用者本人的 Prefs.xml 不受影響。沒有 Prefs.xml 時兩者都不套用（原因見下方），遊戲用預設值。
     /// </summary>
-    private static void ApplyFullscreen(string configDirectory)
+    internal static void ApplyTestPrefs(string configDirectory, bool mute)
     {
         var prefs = Path.Combine(configDirectory, "Prefs.xml");
 
@@ -322,6 +323,11 @@ public sealed class TestEnvironmentPreparer(
             {
                 ApplyFullscreen(root);
 
+                if (mute)
+                {
+                    ApplyMute(root);
+                }
+
                 // 和 RimWorld 自己的 Prefs.Save 用同一個 API，寫出的格式一致。
                 document.Save(prefs);
             }
@@ -332,6 +338,8 @@ public sealed class TestEnvironmentPreparer(
         }
     }
 
+    private static readonly string[] VolumePrefs = ["volumeMaster", "volumeGame", "volumeMusic", "volumeAmbient", "volumeUI"];
+
     /// <summary>
     /// fullscreen=True 在 Unity 2022 走 FullScreenWindow：無邊框、不論 Prefs 的解析度
     /// 是多少都填滿螢幕（解析度不同時縮放），所以不必知道使用者的螢幕尺寸。
@@ -339,6 +347,18 @@ public sealed class TestEnvironmentPreparer(
     /// Unity 在 macOS 也不支援它。
     /// </summary>
     public static void ApplyFullscreen(XElement prefs) => prefs.SetElementValue("fullscreen", "True");
+
+    /// <summary>
+    /// 測試場次一律靜音：把總音量與各類音量（遊戲音效、音樂、環境音、介面音）設為 0。
+    /// 同樣只動複本，使用者本人的音量設定不受影響。
+    /// </summary>
+    public static void ApplyMute(XElement prefs)
+    {
+        foreach (var name in VolumePrefs)
+        {
+            prefs.SetElementValue(name, "0");
+        }
+    }
 
     /// <summary>
     /// RimWorld 以 Mod_＜Mod 資料夾名＞_＜Mod 類別名＞.xml 讀取 ModSettings，

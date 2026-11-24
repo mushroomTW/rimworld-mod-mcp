@@ -183,6 +183,7 @@ Once tier 1 completes, Def search, symbol lookup, inheritance chains, and `read_
 - A generated `ModsConfig.xml` activates only the mod under test and its dependencies, carrying over your existing game version and known DLC.
 - Temporary links in the Mods folder point at your workspace, so edits take effect without copying files. Windows uses junctions (no administrator rights needed); macOS and Linux use symbolic links.
 - By default `run_test_cycle` adds `-NoWindow -NoCrashDialog` (RimWorld 1.7): the game window stays hidden but the game still renders, so screenshots work. The bridge still reports state and errors. Pass `no_window=false` to show the window.
+- By default the session is muted: the isolated copy of `Prefs.xml` gets all volume settings set to 0 (your own file is untouched). This needs an existing `Prefs.xml`; without one the game starts at its default volume. Pass `mute=false` to hear audio.
 - Starting a test is refused while the game is already running — it would interfere with your own save.
 - Stopping a session removes the links, terminates the daemon, and cleans up the temporary save data. **Link removal never recurses into the target, so your mod source is never touched.**
 

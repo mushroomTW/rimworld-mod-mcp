@@ -42,7 +42,8 @@ public sealed class TestCycleService(
         IReadOnlyList<string>? companionMods,
         bool quickTest,
         IReadOnlyList<string>? seedConfig = null,
-        bool noWindow = false)
+        bool noWindow = false,
+        bool mute = true)
     {
         var mod = PathText.ResolveDirectory(modPath);
         var seedFiles = ResolveSeedConfig(seedConfig);
@@ -114,7 +115,7 @@ public sealed class TestCycleService(
                 throw new InvalidOperationException("RimWorld is running. Close the game before starting a test.");
             }
 
-            prepared = environment.Prepare(runId, mod, info.PackageId, paths, modSet.ActiveMods, token, new SeedConfigFiles(seedFiles, modSet.OtherModFolders));
+            prepared = environment.Prepare(runId, mod, info.PackageId, paths, modSet.ActiveMods, token, new SeedConfigFiles(seedFiles, modSet.OtherModFolders), mute);
 
             diagnostics.Clear();
             gameState.Clear();

@@ -67,6 +67,87 @@ public sealed class TestEnvironmentPreparerTests
         Assert.Equal("True", root.Element("fullscreen")!.Value);
     }
 
+    [Test]
+    public void ApplyMute_zeroes_every_volume_and_leaves_the_rest_alone()
+    {
+        var root = XElement.Parse("<PrefsData><volumeGame>0.8</volumeGame><uiScale>1.25</uiScale></PrefsData>");
+
+        TestEnvironmentPreparer.ApplyMute(root);
+
+        foreach (var name in new[] { "volumeMaster", "volumeGame", "volumeMusic", "volumeAmbient", "volumeUI" })
+        {
+            Assert.Equal("0", root.Element(name)!.Value);
+        }
+
+        Assert.Equal("1.25", root.Element("uiScale")!.Value);
+    }
+
+    [Test]
+    public void ApplyTestPrefs_mutes_the_prefs_file_by_default()
+    {
+        var dir = NewConfigDirectory();
+
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "Prefs.xml"), Prefs);
+
+            TestEnvironmentPreparer.ApplyTestPrefs(dir, mute: true);
+
+            var root = XDocument.Load(Path.Combine(dir, "Prefs.xml")).Root!;
+            Assert.Equal("0", root.Element("volumeMaster")!.Value);
+            Assert.Equal("True", root.Element("fullscreen")!.Value);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ApplyTestPrefs_keeps_volume_when_mute_is_off()
+    {
+        var dir = NewConfigDirectory();
+
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "Prefs.xml"), "<PrefsData><volumeMaster>0.8</volumeMaster></PrefsData>");
+
+            TestEnvironmentPreparer.ApplyTestPrefs(dir, mute: false);
+
+            var root = XDocument.Load(Path.Combine(dir, "Prefs.xml")).Root!;
+            Assert.Equal("0.8", root.Element("volumeMaster")!.Value);
+            Assert.Equal("True", root.Element("fullscreen")!.Value);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ApplyTestPrefs_does_not_create_a_missing_prefs_file()
+    {
+        var dir = NewConfigDirectory();
+
+        try
+        {
+            TestEnvironmentPreparer.ApplyTestPrefs(dir, mute: true);
+
+            Assert.False(File.Exists(Path.Combine(dir, "Prefs.xml")));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static string NewConfigDirectory()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "rwmm-prefs-" + Guid.NewGuid().ToString("n")[..12]);
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
     private static XElement WriteConfig(string? existingXml, string? installedVersion)
     {
         var root = Path.Combine(Path.GetTempPath(), "rwmm-cfg-" + Guid.NewGuid().ToString("n")[..12]);
