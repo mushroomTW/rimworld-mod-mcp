@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+import threading
 
 
 def main() -> None:
@@ -47,14 +48,31 @@ def main() -> None:
         for req in requests:
             proc.stdin.write(json.dumps(req) + "\n")
         proc.stdin.flush()
+
+        # 先等 id=2 回應再關閉 stdin，避免 StdioServerTransport 看到 EOF 提前關閉而來不及寫出回應。
+        timer = threading.Timer(30, proc.kill)
+        timer.start()
+        responses: dict[int, dict[str, object]] = {}
+        try:
+            while 2 not in responses:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                msg = json.loads(stripped)
+                if isinstance(msg, dict) and isinstance(msg.get("id"), int):
+                    responses[msg["id"]] = msg
+        finally:
+            timer.cancel()
+
         proc.stdin.close()
-        out = [json.loads(line) for line in proc.stdout.read().splitlines() if line.strip()]
-        proc.wait(timeout=30)
+        proc.wait(timeout=10)
     finally:
         if proc.poll() is None:
             proc.kill()
 
-    responses = {m.get("id"): m for m in out if isinstance(m, dict) and "id" in m}
     if 2 not in responses or "error" in responses[2]:
         sys.exit(f"rimworld_status failed: {responses.get(2)} stderr={proc.stderr.read()}")
 

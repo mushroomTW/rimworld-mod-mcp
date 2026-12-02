@@ -47,7 +47,21 @@ public sealed class SessionGameMatchingTests
 
         try
         {
-            Assert.Equal([session.Id], launcher.FindSessionGames(SleeperProcess.Executable, saveData).Select(game => game.Pid));
+            // macOS 上 fork 後到 execve 更新程序名稱前有短暫時間窗，輪詢等待程序就緒再斷言。
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            var pids = Array.Empty<int>();
+            while (DateTime.UtcNow < deadline)
+            {
+                pids = [.. launcher.FindSessionGames(SleeperProcess.Executable, saveData).Select(game => game.Pid)];
+                if (pids.Length > 0)
+                {
+                    break;
+                }
+
+                Thread.Sleep(50);
+            }
+
+            Assert.Equal([session.Id], pids);
         }
         finally
         {
