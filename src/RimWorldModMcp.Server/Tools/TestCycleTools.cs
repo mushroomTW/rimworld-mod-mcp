@@ -171,6 +171,7 @@ public sealed class TestCycleTools(
 
         return new ListDiagnosticsResult
         {
+            RunId = session.RunId,
             Results = [.. page.Select(r => ToSummary(r, textLimit))],
             Count = page.Count,
             TotalCount = records.Count,
@@ -239,8 +240,8 @@ public sealed class TestCycleTools(
         RunId = session.RunId,
         Mod = session.Mod,
         ActiveMods = session.ActiveMods,
-        SkippedLoadAfter = session.SkippedLoadAfter,
-        Warnings = session.Warnings,
+        SkippedLoadAfter = ToolJson.NonEmpty(session.SkippedLoadAfter),
+        Warnings = ToolJson.NonEmpty(session.Warnings),
         SaveData = session.SaveData,
         // Bridge 把 log 換到場次專屬檔案之後，共用的 Player.log 已經不是這一場的了。
         PlayerLog = session.SaveData is not null && File.Exists(PlayerLogTailer.RedirectedLogPath(session.SaveData))
@@ -256,7 +257,7 @@ public sealed class TestCycleTools(
         PreviousRun = session.PreviousRun,
         TerminatedDaemon = session.Terminated?.Daemon,
         TerminatedGame = session.Terminated?.Game,
-        LinksRemaining = [.. session.Links.Select(l => l.Link)],
+        LinksRemaining = session.Links.Count > 0 ? [.. session.Links.Select(l => l.Link)] : null,
         Game = game is null ? null : new GameStateSummary
         {
             ProgramState = game.ProgramState,
@@ -290,14 +291,12 @@ public sealed class TestCycleTools(
 
     private static DiagnosticSummary ToSummary(DiagnosticRecord record, int maxTextLength) => new()
     {
-        Hash = record.Hash,
         Type = record.Type,
         FirstLine = record.FirstLine.Length > maxTextLength ? record.FirstLine[..maxTextLength] : record.FirstLine,
         // 單行診斷的 text 就是 first_line，重複送一次沒有意義。
         Text = FormatDiagnosticText(record.Text, record.FirstLine, maxTextLength),
-        TextTruncated = record.FirstLine.Length > maxTextLength || (record.Text != record.FirstLine && record.Text.Length > maxTextLength),
+        TextTruncated = record.FirstLine.Length > maxTextLength || (record.Text != record.FirstLine && record.Text.Length > maxTextLength) ? true : null,
         Source = record.Source,
-        RunId = record.RunId,
         Count = record.Count,
         At = record.At,
         Sequence = record.Sequence,
@@ -319,13 +318,13 @@ public sealed record TestSessionResult
     [JsonPropertyName("active_mods")]
     public IReadOnlyList<string> ActiveMods { get; init; } = [];
 
-    /// <summary>Soft load-after targets absent from the selection, hence skipped.</summary>
+    /// <summary>Soft load-after targets absent from the selection, hence skipped. Omitted when empty.</summary>
     [JsonPropertyName("skipped_load_after")]
-    public IReadOnlyList<string> SkippedLoadAfter { get; init; } = [];
+    public IReadOnlyList<string>? SkippedLoadAfter { get; init; }
 
-    /// <summary>Problems that did not block the launch but need fixing, e.g. a Harmony dependency masked by the Bridge's bundled Harmony.</summary>
+    /// <summary>Problems that did not block the launch but need fixing, e.g. a Harmony dependency masked by the Bridge's bundled Harmony. Omitted when empty.</summary>
     [JsonPropertyName("warnings")]
-    public IReadOnlyList<string> Warnings { get; init; } = [];
+    public IReadOnlyList<string>? Warnings { get; init; }
 
     [JsonPropertyName("save_data")]
     public string? SaveData { get; init; }
@@ -341,7 +340,6 @@ public sealed record TestSessionResult
 
     /// <summary>prebuilt (shipped with the tool, no SDK needed) or built (compiled locally against the installed game).</summary>
     [JsonPropertyName("bridge_origin")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? BridgeOrigin { get; init; }
 
     [JsonPropertyName("bridge_reason")]
@@ -369,14 +367,13 @@ public sealed record TestSessionResult
 
     /// <summary>
     /// Links that could not be removed after stopping. Usually the game still holds them —
-    /// close the game and call stop_test again to finish cleanup.
+    /// close the game and call stop_test again to finish cleanup. Omitted when empty.
     /// </summary>
     [JsonPropertyName("links_remaining")]
-    public IReadOnlyList<string> LinksRemaining { get; init; } = [];
+    public IReadOnlyList<string>? LinksRemaining { get; init; }
 
     /// <summary>In-game state last reported by the bridge; null until the bridge connects. Only test_status fills it.</summary>
     [JsonPropertyName("game")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public GameStateSummary? Game { get; init; }
 }
 
@@ -424,6 +421,9 @@ public sealed record GameStateSummary
 /// <summary>Diagnostic listing.</summary>
 public sealed record ListDiagnosticsResult
 {
+    [JsonPropertyName("run_id")]
+    public string? RunId { get; init; }
+
     [JsonPropertyName("results")]
     public required IReadOnlyList<DiagnosticSummary> Results { get; init; }
 
@@ -466,9 +466,6 @@ public sealed record ListDiagnosticsResult
 /// <summary>One diagnostic.</summary>
 public sealed record DiagnosticSummary
 {
-    [JsonPropertyName("hash")]
-    public required string Hash { get; init; }
-
     [JsonPropertyName("type")]
     public required string Type { get; init; }
 
@@ -477,18 +474,15 @@ public sealed record DiagnosticSummary
 
     /// <summary>Full text, possibly truncated. Omitted when the diagnostic is a single line (identical to first_line).</summary>
     [JsonPropertyName("text")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Text { get; init; }
 
+    /// <summary>Only present (true) when text was truncated by max_text_length.</summary>
     [JsonPropertyName("text_truncated")]
-    public required bool TextTruncated { get; init; }
+    public bool? TextTruncated { get; init; }
 
     /// <summary>bridge or player.log.</summary>
     [JsonPropertyName("source")]
     public required string Source { get; init; }
-
-    [JsonPropertyName("run_id")]
-    public string? RunId { get; init; }
 
     /// <summary>Occurrence count of this diagnostic in this session.</summary>
     [JsonPropertyName("count")]

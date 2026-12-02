@@ -115,11 +115,10 @@ public sealed record DefSummary
     public required string DefType { get; init; }
 
     [JsonPropertyName("label")]
-    public required string Label { get; init; }
+    public string? Label { get; init; }
 
     /// <summary>Omitted when empty. search_defs truncates it; read_def returns it in full.</summary>
     [JsonPropertyName("description")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Description { get; init; }
 
     /// <summary>Relative to the Data directory; the first segment is the content pack (Core, Royalty, ...).</summary>
@@ -128,7 +127,6 @@ public sealed record DefSummary
 
     /// <summary>Only present (true) for abstract Defs.</summary>
     [JsonPropertyName("abstract")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Abstract { get; init; }
 
     /// <summary>Inheritance anchor name of an abstract Def.</summary>
@@ -166,7 +164,6 @@ public sealed record ReadSymbolResult
 
     /// <summary>Only when count is 0: symbols whose short name shares a word with the query.</summary>
     [JsonPropertyName("suggestions")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? Suggestions { get; init; }
 
     /// <summary>
@@ -174,7 +171,6 @@ public sealed record ReadSymbolResult
     /// (substring) matches were left out. Absent when results are already substring matches.
     /// </summary>
     [JsonPropertyName("partial_count")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? PartialCount { get; init; }
 }
 
@@ -187,12 +183,10 @@ public sealed record SymbolBrief
 {
     /// <summary>Members only: name relative to the listed parent. Omitted for types, whose signature carries the full name.</summary>
     [JsonPropertyName("name")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Name { get; init; }
 
     /// <summary>Only present when the result's rows span several assemblies; otherwise see the result-level assembly.</summary>
     [JsonPropertyName("assembly")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Assembly { get; init; }
 
     [JsonPropertyName("signature")]
@@ -220,12 +214,10 @@ public sealed record SymbolSummary
 
     /// <summary>Full base-type chain, nearest first. Omitted when empty.</summary>
     [JsonPropertyName("base_chain")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? BaseChain { get; init; }
 
     /// <summary>Omitted when empty.</summary>
     [JsonPropertyName("interfaces")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? Interfaces { get; init; }
 
     [JsonPropertyName("accessibility")]
@@ -243,7 +235,6 @@ public sealed record SymbolSummary
 
     /// <summary>Why <c>body</c> is missing although it was requested. Omitted otherwise.</summary>
     [JsonPropertyName("body_note")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? BodyNote { get; init; }
 }
 
@@ -266,9 +257,9 @@ public sealed record ListSymbolsResult
     [JsonPropertyName("limit_reached")]
     public required bool LimitReached { get; init; }
 
-    /// <summary>When parent is a namespace, its immediate child namespaces.</summary>
+    /// <summary>When parent is a namespace, its immediate child namespaces. Omitted when empty.</summary>
     [JsonPropertyName("child_namespaces")]
-    public required IReadOnlyList<string> ChildNamespaces { get; init; }
+    public IReadOnlyList<string>? ChildNamespaces { get; init; }
 }
 
 /// <summary>One excerpt of a decompiled file.</summary>
@@ -325,7 +316,6 @@ public sealed record SearchSourceResult
 
     /// <summary>Why the last indexing attempt failed. Retried automatically once the mod's DLLs change.</summary>
     [JsonPropertyName("index_error")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? IndexError { get; init; }
 
     /// <summary>
@@ -338,7 +328,6 @@ public sealed record SearchSourceResult
 
     /// <summary>Why the result is incomplete (null when complete). time_budget: time ran out with candidates left — narrow file_pattern/pattern/limit and run again. candidate_bytes: candidate size budget ran out — split the corpus with file_pattern and query in parts.</summary>
     [JsonPropertyName("incomplete_reason")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? IncompleteReason { get; init; }
 }
 
@@ -347,7 +336,6 @@ public sealed record SourceFileMatches
 {
     /// <summary>Only present when the result-level assembly is null (hits span several assemblies).</summary>
     [JsonPropertyName("assembly")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Assembly { get; init; }
 
     [JsonPropertyName("file")]
@@ -375,8 +363,11 @@ public sealed record FindDefUsagesResult
 
     /// <summary>The mod searched; absent when searching the game.</summary>
     [JsonPropertyName("package_id")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? PackageId { get; init; }
+
+    /// <summary>The assembly shared by every C# file group; omitted when C# hits span several assemblies (each C# group then carries its own) or when there are no C# hits.</summary>
+    [JsonPropertyName("assembly")]
+    public string? Assembly { get; init; }
 
     /// <summary>References grouped by file.</summary>
     [JsonPropertyName("results")]
@@ -392,22 +383,18 @@ public sealed record FindDefUsagesResult
 
     /// <summary>C# part only: whether the decompiled source index is complete. Absent when C# was not searched.</summary>
     [JsonPropertyName("source_indexed")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? SourceIndexed { get; init; }
 
     /// <summary>C# part only: true while the source index is still building, so C# usages may be missing; retry later.</summary>
     [JsonPropertyName("indexing")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Indexing { get; init; }
 
     /// <summary>C# part only: why the source index failed.</summary>
     [JsonPropertyName("index_error")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? IndexError { get; init; }
 
     /// <summary>C# part only: set when the search stopped early, so C# usages may be incomplete.</summary>
     [JsonPropertyName("incomplete_reason")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? IncompleteReason { get; init; }
 }
 
@@ -421,9 +408,8 @@ public sealed record DefUsageFile
     [JsonPropertyName("source_kind")]
     public required string SourceKind { get; init; }
 
-    /// <summary>Assembly key of a decompiled C# file; read it with read_source_file.</summary>
+    /// <summary>Assembly key of a decompiled C# file; omitted when hoisted to result-level assembly.</summary>
     [JsonPropertyName("assembly")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Assembly { get; init; }
 
     [JsonPropertyName("hits")]
@@ -442,6 +428,5 @@ public sealed record DefUsageHit
 
     /// <summary>Only present as heuristic (string-match guess); absent means exact (structured source).</summary>
     [JsonPropertyName("confidence")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Confidence { get; init; }
 }

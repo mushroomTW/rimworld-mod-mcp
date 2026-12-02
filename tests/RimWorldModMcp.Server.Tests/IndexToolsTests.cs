@@ -447,7 +447,7 @@ public sealed class IndexToolsTests
         Assert.Equal([5, 6], file.GetProperty("hits").EnumerateArray().Select(h => h.GetProperty("line").GetInt32()));
     }
 
-    /// <summary>C# 裡以 XxxDefOf.＜defName＞ 使用 Def 的地方，帶組件鍵與該行程式碼。</summary>
+    /// <summary>C# 裡以 XxxDefOf.＜defName＞ 使用 Def 的地方，單一組件時 assembly 提到結果層。</summary>
     [Test]
     public async Task FindDefUsagesFindsDefOfUsagesInCSharp()
     {
@@ -457,10 +457,12 @@ public sealed class IndexToolsTests
             ["source_kind"] = "csharp",
         });
 
+        Assert.Equal("Assembly-CSharp", result.GetProperty("assembly").GetString());
+
         var file = Assert.Single(result.GetProperty("results").EnumerateArray());
         Assert.Equal("RimWorld/Smelter.cs", file.GetProperty("file_path").GetString());
         Assert.Equal("csharp", file.GetProperty("source_kind").GetString());
-        Assert.Equal("Assembly-CSharp", file.GetProperty("assembly").GetString());
+        Assert.False(file.TryGetProperty("assembly", out _));
 
         var hit = Assert.Single(file.GetProperty("hits").EnumerateArray());
         Assert.Equal(3, hit.GetProperty("line").GetInt32());
@@ -565,5 +567,25 @@ public sealed class IndexToolsTests
         });
 
         Assert.True(usagesResult.TryGetProperty("count", out var count) && count.GetInt32() == 1);
+    }
+
+    /// <summary>預設查詢省略 null 與空陣列欄位，避免高頻列表重複送出無資訊的 key。</summary>
+    [Test]
+    public async Task ResponsesOmitNullAndEmptyOptionalFields()
+    {
+        var defs = await _server.CallAsync("search_defs", new Dictionary<string, object?>
+        {
+            ["query"] = "Plasteel",
+        });
+        var def = Assert.Single(defs.GetProperty("results").EnumerateArray());
+        Assert.False(def.TryGetProperty("xml", out _));
+        Assert.False(def.TryGetProperty("xml_truncated", out _));
+        Assert.False(def.TryGetProperty("inherit_name", out _));
+
+        var members = await _server.CallAsync("list_symbols", new Dictionary<string, object?>
+        {
+            ["parent"] = "Verse.ThingDef",
+        });
+        Assert.False(members.TryGetProperty("child_namespaces", out _));
     }
 }

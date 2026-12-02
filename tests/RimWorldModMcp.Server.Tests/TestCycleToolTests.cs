@@ -157,6 +157,7 @@ public sealed class TestCycleToolTests
         Assert.Equal(1, result.GetProperty("count").GetInt32());
         Assert.Equal(1, result.GetProperty("total_count").GetInt32());
         Assert.Equal(2, result.GetProperty("error_count").GetInt32());
+        Assert.Equal(RunId, result.GetProperty("run_id").GetString());
         Assert.Equal(1, result.GetProperty("warning_count").GetInt32());
         Assert.False(result.GetProperty("limit_reached").GetBoolean());
 
@@ -164,9 +165,11 @@ public sealed class TestCycleToolTests
         Assert.Equal("warning", entry.GetProperty("type").GetString());
         Assert.Equal("player.log", entry.GetProperty("source").GetString());
 
-        // 單行診斷不重複送 text：省下的 token 加總起來可觀。
+        // 單行診斷不重複送 text；未截斷省略 text_truncated；run_id 已提到頂層且移除無用的 hash。
         Assert.False(entry.TryGetProperty("text", out _));
-        Assert.False(entry.GetProperty("text_truncated").GetBoolean());
+        Assert.False(entry.TryGetProperty("text_truncated", out _));
+        Assert.False(entry.TryGetProperty("run_id", out _));
+        Assert.False(entry.TryGetProperty("hash", out _));
     }
 
     [Test]
@@ -184,7 +187,7 @@ public sealed class TestCycleToolTests
         // 要完整堆疊就把上限調大。
         var full = (await _server.CallAsync("list_test_diagnostics", Args(("max_text_length", 20000)))).GetProperty("results")[0];
 
-        Assert.False(full.GetProperty("text_truncated").GetBoolean());
+        Assert.False(full.TryGetProperty("text_truncated", out _));
         Assert.EndsWith("Frame39.Tick()", full.GetProperty("text").GetString());
     }
 

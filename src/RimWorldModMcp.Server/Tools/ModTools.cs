@@ -72,12 +72,12 @@ public sealed class ModTools(ModCatalog catalog)
         Name = mod.Name,
         Path = mod.Path,
         Source = mod.Source,
-        Dependencies = mod.Dependencies,
-        LoadAfter = mod.LoadAfter,
-        ForceLoadAfter = mod.ForceLoadAfter,
-        ForceLoadBefore = mod.ForceLoadBefore,
-        IncompatibleWith = mod.IncompatibleWith,
-        SupportedVersions = mod.SupportedVersions,
+        Dependencies = ToolJson.NonEmpty(mod.Dependencies),
+        LoadAfter = ToolJson.NonEmpty(mod.LoadAfter),
+        ForceLoadAfter = ToolJson.NonEmpty(mod.ForceLoadAfter),
+        ForceLoadBefore = ToolJson.NonEmpty(mod.ForceLoadBefore),
+        IncompatibleWith = ToolJson.NonEmpty(mod.IncompatibleWith),
+        SupportedVersions = ToolJson.NonEmpty(mod.SupportedVersions),
     };
 }
 
@@ -111,36 +111,29 @@ public sealed record ModSummary
 
     /// <summary>Omitted from list_installed_mods unless include_details is set.</summary>
     [JsonPropertyName("path")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Path { get; init; }
 
     /// <summary>local, workshop, core, or expansion.</summary>
     [JsonPropertyName("source")]
     public required string Source { get; init; }
 
-    /// <summary>The six fields below are likewise omitted unless include_details is set.</summary>
+    /// <summary>The six fields below are omitted unless include_details is set and non-empty.</summary>
     [JsonPropertyName("dependencies")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? Dependencies { get; init; }
 
     [JsonPropertyName("load_after")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? LoadAfter { get; init; }
 
     /// <summary>Hard ordering the game sorts by like load_after; official DLCs order themselves only through these.</summary>
     [JsonPropertyName("force_load_after")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? ForceLoadAfter { get; init; }
 
     [JsonPropertyName("force_load_before")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? ForceLoadBefore { get; init; }
 
     [JsonPropertyName("incompatible_with")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? IncompatibleWith { get; init; }
 
     [JsonPropertyName("supported_versions")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? SupportedVersions { get; init; }
 }

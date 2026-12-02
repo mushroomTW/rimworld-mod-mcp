@@ -327,7 +327,7 @@ public sealed class IndexTools(
                 Results = rows,
                 Count = hits.Count,
                 LimitReached = hits.Count >= Math.Clamp(limit, 1, 500),
-                ChildNamespaces = SymbolRepository.ChildNamespaces(connection, resolved, assemblyLike),
+                ChildNamespaces = ToolJson.NonEmpty(SymbolRepository.ChildNamespaces(connection, resolved, assemblyLike)),
             };
         });
 
@@ -549,16 +549,20 @@ public sealed class IndexTools(
                 .Select(h => (h.File, "csharp", (string?)h.Assembly, new DefUsageHit { Line = h.Line, Context = h.Text.Trim() })));
         }
 
+        var csharpAssemblies = usages.Where(u => u.Assembly is not null).Select(u => u.Assembly!).Distinct().ToList();
+        var sharedAssembly = csharpAssemblies.Count == 1 ? csharpAssemblies[0] : null;
+
         return new FindDefUsagesResult
         {
             DefName = def_name,
             PackageId = mod?.PackageId,
+            Assembly = sharedAssembly,
             // 一個 Def 常在同一檔案被引用十幾次；逐列重複檔案路徑佔了一半篇幅。
             Results = [.. usages.GroupBy(u => (u.FilePath, u.SourceKind, u.Assembly)).Select(g => new DefUsageFile
             {
                 FilePath = g.Key.FilePath,
                 SourceKind = g.Key.SourceKind,
-                Assembly = g.Key.Assembly,
+                Assembly = sharedAssembly is null ? g.Key.Assembly : null,
                 Hits = [.. g.Select(u => u.Hit)],
             })],
             Count = usages.Count,
@@ -598,7 +602,7 @@ public sealed class IndexTools(
     {
         DefName = hit.DefName,
         DefType = hit.DefType,
-        Label = hit.Label,
+        Label = hit.Label.Length > 0 ? hit.Label : null,
         Description = FormatDescription(hit.Description, descriptionChars),
         FilePath = hit.FilePath,
         Abstract = hit.Abstract ? true : null,
