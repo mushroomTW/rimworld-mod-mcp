@@ -27,7 +27,7 @@ public sealed partial class ToolContractTests
         string[] expected =
         [
             "rimworld_status",
-            "search_defs", "read_def", "read_symbol", "list_symbols", "find_descendants",
+            "search_defs", "read_def", "read_symbol", "list_symbols",
             "search_source", "read_source_file", "find_def_usages",
             "list_installed_mods",
             "run_test_cycle", "test_status", "stop_test", "list_test_diagnostics",
@@ -112,7 +112,6 @@ public sealed partial class ToolContractTests
             ["read_def"] = (true, false, true, false),
             ["read_symbol"] = (true, false, true, false),
             ["list_symbols"] = (true, false, true, false),
-            ["find_descendants"] = (true, false, true, false),
             ["search_source"] = (false, true, true, false),
             ["read_source_file"] = (true, false, true, false),
             ["find_def_usages"] = (false, true, true, false),

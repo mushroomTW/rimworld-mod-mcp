@@ -276,6 +276,23 @@ public sealed class IndexToolsTests
         Assert.True(missResult.TryGetProperty("suggestions", out _));
     }
 
+    /// <summary>base_chain 寫入索引後要原樣經 read_symbol 回到呼叫端。</summary>
+    [Test]
+    public async Task ReadSymbolReturnsTheStoredBaseChain()
+    {
+        foreach (var (name, expected) in new[] { ("Verse.ThingDef", "Verse.Def"), ("Verse.ShieldBelt", "Verse.ThingDef") })
+        {
+            var result = await _server.CallAsync("read_symbol", new Dictionary<string, object?>
+            {
+                ["name"] = name,
+                ["include_body"] = false
+            });
+
+            var chain = Assert.Single(result.GetProperty("results").EnumerateArray()).GetProperty("base_chain");
+            Assert.Equal([expected], chain.EnumerateArray().Select(e => e.GetString()));
+        }
+    }
+
     /// <summary>Mod 組件不會被自動重建碰到：提示要指出重新索引該 Mod 的方法，而不是「稍後重試」。</summary>
     [Test]
     public void StaleBodyNoteTellsHowToReindexAMod()
@@ -366,7 +383,7 @@ public sealed class IndexToolsTests
     }
 
     [Test]
-    public async Task ListSymbolsAndFindDescendants()
+    public async Task ListSymbolsBrowsesNamespacesAndTypes()
     {
         var listResult = await _server.CallAsync("list_symbols", new Dictionary<string, object?>
         {
@@ -383,14 +400,6 @@ public sealed class IndexToolsTests
         });
 
         Assert.True(listMembers.TryGetProperty("count", out _));
-
-        var descendants = await _server.CallAsync("find_descendants", new Dictionary<string, object?>
-        {
-            ["base_type"] = "Verse.ThingDef",
-            ["limit"] = 10
-        });
-
-        Assert.True(descendants.TryGetProperty("count", out var dCount) && dCount.GetInt32() >= 1);
     }
 
     /// <summary>
@@ -400,13 +409,13 @@ public sealed class IndexToolsTests
     [Test]
     public async Task SymbolBriefsCarryNoFieldsRedundantWithSignature()
     {
-        var descendants = await _server.CallAsync("find_descendants", new Dictionary<string, object?>
+        var types = await _server.CallAsync("list_symbols", new Dictionary<string, object?>
         {
-            ["base_type"] = "Verse.ThingDef",
+            ["parent"] = "Verse",
         });
 
-        var type = Assert.Single(descendants.GetProperty("results").EnumerateArray());
-        Assert.Equal("public class ShieldBelt : ThingDef", type.GetProperty("signature").GetString());
+        var type = Assert.Single(types.GetProperty("results").EnumerateArray(),
+            t => t.GetProperty("signature").GetString() == "public class ShieldBelt : ThingDef");
         Assert.False(type.TryGetProperty("name", out _));
         Assert.False(type.TryGetProperty("kind", out _));
 

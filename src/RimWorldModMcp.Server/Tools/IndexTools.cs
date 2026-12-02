@@ -337,55 +337,6 @@ public sealed class IndexTools(
     private static string? AssemblyLike(string? assembly)
         => string.IsNullOrEmpty(assembly) ? null : $"%{FtsQuery.LikeLiteral(assembly)}%";
 
-    [McpServerTool(Name = "find_descendants", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("List every class deriving from the given type, including indirect descendants within the same assembly; indexed mod types are found only when the given type is their direct base. On zero hits, suggestions lists similar type names.")]
-    public FindDescendantsResult FindDescendants(
-        [Description("Base type: full name (Verse.ThingComp) or short name (ThingComp) when unambiguous.")]
-        string base_type,
-        [Description("Maximum results, 1-500.")]
-        int limit = 100) => Query(() =>
-    {
-        using var connection = database.Open();
-        var resolved = ResolveTypeName(connection, base_type);
-        var hits = SymbolRepository.Descendants(connection, resolved, limit);
-        var (sharedAssembly, rows) = ToBriefs(hits, h => h.Fqn);
-
-        return new FindDescendantsResult
-        {
-            BaseType = resolved,
-            Assembly = sharedAssembly,
-            Results = rows,
-            Count = hits.Count,
-            Suggestions = hits.Count == 0 ? SymbolRepository.Suggest(connection, base_type, 5) : null,
-        };
-    });
-
-    /// <summary>
-    /// 短名 → 唯一的型別 fqn。read_symbol 接受短名而 find_descendants 只收 fqn，
-    /// 呼叫端得多走一趟；這裡補齊。多個同名型別時報錯列出候選，讓呼叫端挑。
-    /// 已含 . 的輸入視為 fqn 原樣使用。
-    /// </summary>
-    private static string ResolveTypeName(Microsoft.Data.Sqlite.SqliteConnection connection, string name)
-    {
-        if (name.Contains('.'))
-        {
-            return name;
-        }
-
-        var candidates = SymbolRepository.Read(connection, name, 10)
-            .Where(h => h.ShortName == name && h.Kind is "Class" or "Struct" or "Interface")
-            .Select(h => h.Fqn)
-            .Distinct()
-            .ToList();
-
-        return candidates.Count switch
-        {
-            0 => name,
-            1 => candidates[0],
-            _ => throw new ArgumentException($"Ambiguous type name '{name}'; use one of: {string.Join(", ", candidates)}", nameof(name)),
-        };
-    }
-
     // Mod 搜尋按需寫入索引並清除過期組件；快取有效時重複搜尋不再觸發索引。
     [McpServerTool(Name = "search_source", UseStructuredContent = true, ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
     [Description("Regex search (.NET syntax, case-insensitive) over decompiled source: the game by default, or one installed mod with package_id (e.g. pattern=HarmonyPatch lists its patches). Simple literals work best (e.g. CurTimeSpeed); a|b matches either branch. indexing=true means the index is building in the background; retry in a while. budget_exceeded=true means the search ran out of time with candidate files left unscanned, so the result is incomplete — narrow it with file_pattern and run it again. Read a hit with read_source_file.")]

@@ -262,45 +262,6 @@ public static class SymbolRepository
     }
 
     /// <summary>
-    /// 找出所有繼承自指定型別的類別。
-    /// 這是 Python 版答不出來的查詢——它的 parent 只有一層。
-    /// </summary>
-    public static List<SymbolHit> Descendants(SqliteConnection connection, string baseTypeFqn, int limit)
-    {
-        // base_chain 裡存的是去除泛型引數的定義名稱（見 AssemblySymbolReader.BaseChain），
-        // 查詢輸入也做同樣的正規化，Verse.Comp<T> 與 Verse.Comp`1 都能查。
-        var backtick = baseTypeFqn.IndexOf('`');
-        var angle = baseTypeFqn.IndexOf('<');
-        var cut = (backtick, angle) switch
-        {
-            (< 0, < 0) => -1,
-            (< 0, _) => angle,
-            (_, < 0) => backtick,
-            _ => Math.Min(backtick, angle),
-        };
-
-        if (cut >= 0)
-        {
-            baseTypeFqn = baseTypeFqn[..cut];
-        }
-
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT assembly, fqn, short_name, kind, parent_fqn, metadata_token, signature, base_chain, interfaces, accessibility, is_static, assembly_path
-            FROM symbol
-            WHERE base_chain IS NOT NULL
-              AND ('|' || base_chain || '|') LIKE $needle ESCAPE '\'
-            ORDER BY fqn
-            LIMIT $limit;
-            """;
-
-        command.Parameters.AddWithValue("$needle", $"%|{FtsQuery.LikeLiteral(baseTypeFqn)}|%");
-        command.Parameters.AddWithValue(LimitParam, Math.Clamp(limit, 1, 500));
-
-        return ReadHits(command);
-    }
-
-    /// <summary>
     /// 零命中時的「你是不是要找」：把名稱最後一段依大小寫切成詞，
     /// 各自對 short_name 做子字串比對。LLM 呼叫端常記錯一半的名字
     /// （ResolutionUtility → Resolution / Utility），這比整段 LIKE 有用得多。

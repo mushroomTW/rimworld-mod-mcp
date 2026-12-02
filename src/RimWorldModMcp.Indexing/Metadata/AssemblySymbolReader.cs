@@ -343,8 +343,9 @@ public sealed class AssemblySymbolReader
     /// 泛型實例化的基底（class Foo : Comp＜Bar＞）的 handle 是
     /// TypeSpecification 而不是 TypeDefinition——不解開它的話，鏈在第一層就斷，
     /// RimWorld 大量以泛型為基底的家族（Dialog_*、CompProperties_* 等）
-    /// 在 find_descendants 全部查不到。鏈上存的是去除引數的定義名稱，
-    /// 讓 Descendants 的精確比對不受實例化引數影響。
+    /// 的繼承鏈都不完整。解開後往上走的是基底的泛型定義（Comp`1），
+    /// 更上層的基底只能用定義的型別參數表達，實例化引數無法逐層代入；
+    /// 所以每一層都存去除 arity 與引數的定義名稱，讓整條鏈格式一致。
     /// </para>
     /// </summary>
     private static List<string> BaseChain(MetadataReader reader, TypeDefinition type, GenericContext context)

@@ -247,28 +247,6 @@ public sealed record SymbolSummary
     public string? BodyNote { get; init; }
 }
 
-/// <summary>Inheritance lookup result.</summary>
-public sealed record FindDescendantsResult
-{
-    [JsonPropertyName("base_type")]
-    public required string BaseType { get; init; }
-
-    /// <summary>The assembly shared by every row; null when rows span several assemblies (each row then carries its own).</summary>
-    [JsonPropertyName("assembly")]
-    public string? Assembly { get; init; }
-
-    [JsonPropertyName("results")]
-    public required IReadOnlyList<SymbolBrief> Results { get; init; }
-
-    [JsonPropertyName("count")]
-    public required int Count { get; init; }
-
-    /// <summary>Only when count is 0: type names that share a word with base_type.</summary>
-    [JsonPropertyName("suggestions")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public IReadOnlyList<string>? Suggestions { get; init; }
-}
-
 /// <summary>Symbol browse result.</summary>
 public sealed record ListSymbolsResult
 {

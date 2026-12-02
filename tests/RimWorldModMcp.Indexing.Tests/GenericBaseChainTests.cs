@@ -1,7 +1,4 @@
-using Microsoft.Data.Sqlite;
-using RimWorldModMcp.Core.Paths;
 using RimWorldModMcp.Indexing.Metadata;
-using RimWorldModMcp.Indexing.Storage;
 
 namespace RimWorldModMcp.Indexing.Tests;
 
@@ -11,7 +8,7 @@ namespace RimWorldModMcp.Indexing.Tests;
 /// <para>
 /// class Foo : Comp＜Bar＞ 的基底 handle 是 TypeSpecification 而非
 /// TypeDefinition——不解開它，繼承鏈在第一層就斷，RimWorld 大量以泛型為
-/// 基底的家族在 find_descendants 全部隱形。
+/// 基底的家族的 base_chain 都不完整。
 /// </para>
 /// </summary>
 public sealed class GenericBaseChainTests : IDisposable
@@ -66,29 +63,6 @@ public sealed class GenericBaseChainTests : IDisposable
         // 去除引數的定義名稱，且鏈要繼續走到 System.Object 而不是斷在第一層。
         Assert.Contains("TestNs.Comp", chain);
         Assert.Contains("System.Object", chain);
-    }
-
-    [Test]
-    public void DescendantsFindsSubclassesOfGenericBases()
-    {
-        var storeRoot = Path.Combine(_root, "db");
-        var store = new StoreDirectories(Path.Combine(storeRoot, "data"), Path.Combine(storeRoot, "cache"));
-        var database = new IndexDatabase(store);
-
-        try
-        {
-            using var connection = database.Open();
-
-            SymbolRepository.Insert(connection, _symbols);
-
-            // 泛型引數不論寫不寫都要查得到。
-            Assert.Contains(SymbolRepository.Descendants(connection, "TestNs.Comp", 10), hit => hit.Fqn == "TestNs.Foo");
-            Assert.Contains(SymbolRepository.Descendants(connection, "TestNs.Comp<T>", 10), hit => hit.Fqn == "TestNs.Foo");
-        }
-        finally
-        {
-            SqliteConnection.ClearAllPools();
-        }
     }
 
     /// <summary>

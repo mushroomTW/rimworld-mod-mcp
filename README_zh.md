@@ -141,7 +141,6 @@ macOS 與 Linux 改填下載檔案的絕對路徑。若從原始碼安裝為 dot
 | `read_def` | 讀取單一 Def 的完整 XML。抽象 Def 用它的 `Name` 屬性查。 |
 | `read_symbol` | 查詢符號的簽章、完整繼承鏈與介面，可選擇一併反編譯原始碼。精確命中優先：有精確命中時不再混入子字串命中，只在 `partial_count` 計數。`assembly` 可限定單一組件（或多版本 Mod 的其中一個版本）。零命中時回 `suggestions`。 |
 | `list_symbols` | 不靠關鍵字瀏覽：給 namespace 列出其中的頂層型別與子 namespace，給型別列出它的成員。parent 不存在時報錯而不是回空清單。 |
-| `find_descendants` | 找出所有繼承自指定型別的類別；短名不歧義時也可以。零命中時回 `suggestions`。 |
 | `search_source` | 以正規表示式（.NET 語法，一律不分大小寫）搜尋反編譯後的原始碼：預設搜遊戲本體，給 `package_id` 則搜一個已安裝的 Mod（首次會在背景反編譯，`indexing=true` 代表稍後再試）。`assembly`（例如 `1.7/`）可只搜 Mod 其中一個版本的 DLL。優先用簡單字面量（`CurTimeSpeed`）；`a|b` 取聯集。 |
 | `read_source_file` | 用搜尋結果回傳的 `assembly` 與 `file` 讀取完整反編譯檔案（遊戲或 Mod），支援以行數分頁（`start_line`＋`max_bytes`）。若查無結果可先確認 `source_indexed` 是否建置完成。 |
 | `find_def_usages` | 找出一個 Def 被引用的位置：XML 交叉引用，以及 C# 中透過 `XxxDefOf.<defName>` 使用它的程式碼（在反編譯原始碼中搜尋，`indexing=true` 表示稍後重試）。預設查遊戲本體，帶 `package_id` 則查某個已安裝的 Mod（它的 Def XML 會當場掃描）。手寫 `Languages/` 翻譯前先用它驗證欄位。 |
