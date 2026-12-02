@@ -32,7 +32,7 @@ public sealed partial class RimWorldLocator
 
     private readonly Lock _cacheGate = new();
     private RimWorldPaths? _cachedPaths;
-    private DateTime _cachedAtUtc;
+    private long _cachedAtTicks;
 
     /// <summary>
     /// 偵測結果的短期快取。完整偵測要走 install candidates、讀 libraryfolders.vdf、
@@ -45,7 +45,7 @@ public sealed partial class RimWorldLocator
     {
         lock (_cacheGate)
         {
-            if (_cachedPaths is not null && DateTime.UtcNow - _cachedAtUtc < DetectCacheTtl)
+            if (_cachedPaths is not null && System.Diagnostics.Stopwatch.GetElapsedTime(_cachedAtTicks) < DetectCacheTtl)
             {
                 return _cachedPaths;
             }
@@ -56,7 +56,7 @@ public sealed partial class RimWorldLocator
         lock (_cacheGate)
         {
             _cachedPaths = detected;
-            _cachedAtUtc = DateTime.UtcNow;
+            _cachedAtTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         }
 
         return detected;
@@ -109,7 +109,8 @@ public sealed partial class RimWorldLocator
     /// </summary>
     private static string? WorkshopDirectory(string install)
     {
-        var steamApps = Directory.GetParent(install)?.Parent?.FullName;
+        var trimmed = Path.TrimEndingDirectorySeparator(install);
+        var steamApps = Directory.GetParent(trimmed)?.Parent?.FullName;
         if (steamApps is null)
         {
             return null;
@@ -162,8 +163,30 @@ public sealed partial class RimWorldLocator
                 continue;
             }
 
-            var deps = Directory.GetFiles(macOsDir, "*.deps.json").Order(StringComparer.Ordinal).FirstOrDefault();
-            var name = deps is null ? GameName : Path.GetFileName(deps)[..^".deps.json".Length];
+            string[] depsFiles;
+            try
+            {
+                depsFiles = Directory.GetFiles(macOsDir, "*.deps.json");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                depsFiles = [];
+            }
+
+            // 優先挑對應同名執行檔實際存在的 *.deps.json，避免被其他函式庫的 .deps.json 誤導。
+            var matchedName = depsFiles
+                .Order(StringComparer.Ordinal)
+                .Select(file => Path.GetFileName(file)[..^".deps.json".Length])
+                .Where(candidate => candidate.Length > 0)
+                .FirstOrDefault(candidate => File.Exists(Path.Combine(macOsDir, candidate)));
+
+            var name = matchedName
+                ?? depsFiles
+                    .Order(StringComparer.Ordinal)
+                    .Select(file => Path.GetFileName(file)[..^".deps.json".Length])
+                    .FirstOrDefault(candidate => candidate.Length > 0)
+                ?? GameName;
+
             return (macOsDir, Path.Combine(macOsDir, name));
         }
 
@@ -202,7 +225,7 @@ public sealed partial class RimWorldLocator
             var expanded = PathText.ExpandUser(overridePath);
             if (Directory.Exists(expanded))
             {
-                yield return Path.GetFullPath(expanded);
+                yield return Path.TrimEndingDirectorySeparator(Path.GetFullPath(expanded));
             }
         }
 
@@ -286,10 +309,28 @@ public sealed partial class RimWorldLocator
     /// </summary>
     private static string? ResolvePlayerLog()
     {
-        var candidates = PlayerLogCandidates().ToList();
+        var overridePath = EnvironmentVariables.PlayerLog;
 
-        return candidates.FirstOrDefault(File.Exists)
-            ?? candidates.FirstOrDefault(path => Directory.Exists(Path.GetDirectoryName(Path.GetDirectoryName(path))));
+        if (!string.IsNullOrWhiteSpace(overridePath))
+        {
+            var expanded = PathText.ExpandUser(overridePath);
+
+            if (File.Exists(expanded))
+            {
+                return expanded;
+            }
+
+            var parent = Path.GetDirectoryName(Path.GetFullPath(expanded));
+            if (parent is not null && Directory.Exists(parent))
+            {
+                return expanded;
+            }
+        }
+
+        var defaultLog = Path.Combine(DotNetLogRoot(), "Logs", "Player.log");
+        return File.Exists(defaultLog) || Directory.Exists(Path.GetDirectoryName(Path.GetDirectoryName(defaultLog)))
+            ? defaultLog
+            : null;
     }
 
     /// <summary>
@@ -300,18 +341,6 @@ public sealed partial class RimWorldLocator
         => OperatingSystem.IsMacOS()
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Application Support", "Ludeon Studios", RimWorldFolderName)
             : ConfigRoots().First();
-
-    private static IEnumerable<string> PlayerLogCandidates()
-    {
-        var overridePath = EnvironmentVariables.PlayerLog;
-        if (!string.IsNullOrWhiteSpace(overridePath))
-        {
-            yield return PathText.ExpandUser(overridePath);
-        }
-
-        // 日誌由新引擎寫在日誌根目錄的 Logs/ 底下（依據反編譯的啟動程式碼）。
-        yield return Path.Combine(DotNetLogRoot(), "Logs", "Player.log");
-    }
 
     private static IEnumerable<string> ConfigRoots()
     {

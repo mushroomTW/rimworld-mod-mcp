@@ -226,12 +226,29 @@ public sealed class DiagnosticStore(StoreDirectories store)
                 merged = merged[..MaxTextChars];
             }
 
-            records[index] = record with
+            var newHash = Signature(record.Type, merged);
+            var duplicateIndex = records.FindIndex(r => r.Hash == newHash);
+
+            if (duplicateIndex >= 0 && duplicateIndex != index)
             {
-                Text = merged,
-                At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Sequence = ++_nextSequence,
-            };
+                // 合併堆疊後與既有紀錄（例如 Bridge 已先送達的完整堆疊）雜湊相同：
+                // 併回既有紀錄並移除重複項，維持去重不變式。
+                var existing = records[duplicateIndex];
+                records[duplicateIndex] = existing.Source == record.Source
+                    ? existing with { Count = existing.Count + record.Count, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), Sequence = ++_nextSequence }
+                    : existing;
+                records.RemoveAt(index);
+            }
+            else
+            {
+                records[index] = record with
+                {
+                    Hash = newHash,
+                    Text = merged,
+                    At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Sequence = ++_nextSequence,
+                };
+            }
 
             AtomicJson.Write(store.DiagnosticsFile, records, JsonOptions, durable: false);
         }
@@ -259,7 +276,8 @@ public sealed class DiagnosticStore(StoreDirectories store)
         AtomicJson.Write(
             store.DiagnosticTotalsFile,
             totals with { Error = totals.Error + errors, Warning = totals.Warning + warnings },
-            JsonOptions);
+            JsonOptions,
+            durable: false);
     }
 
     private static void CountByType(string type, ref int errors, ref int warnings)
@@ -296,6 +314,8 @@ public sealed class DiagnosticStore(StoreDirectories store)
         }
     }
 
+    private const int MaxFirstLineChars = 2_000;
+
     private (DiagnosticRecord Record, bool IsNew) MergeInto(
         List<DiagnosticRecord> records,
         string type,
@@ -304,6 +324,11 @@ public sealed class DiagnosticStore(StoreDirectories store)
         string source,
         string? runId)
     {
+        if (firstLine.Length > MaxFirstLineChars)
+        {
+            firstLine = firstLine[..MaxFirstLineChars];
+        }
+
         if (text.Length > MaxTextChars)
         {
             text = text[..MaxTextChars];

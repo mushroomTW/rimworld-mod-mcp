@@ -95,7 +95,7 @@ internal static class ToolGuard
     /// 可讀訊息會掩蓋 bug。
     /// </para>
     /// </summary>
-    private static bool IsExpected(Exception e) => e is
+    private static bool IsExpected(Exception e) => e is not ObjectDisposedException && e is
         ArgumentException
         or InvalidOperationException
         or UnauthorizedAccessException

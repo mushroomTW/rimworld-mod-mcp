@@ -25,12 +25,18 @@ internal static class GameAssemblyCatalog
         using var document = JsonDocument.Parse(File.ReadAllBytes(dependencyFile));
         var root = document.RootElement;
 
-        if (!root.TryGetProperty("runtimeTarget", out var runtimeTarget)
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("runtimeTarget", out var runtimeTarget)
+            || runtimeTarget.ValueKind != JsonValueKind.Object
             || !runtimeTarget.TryGetProperty("name", out var targetNameElement)
+            || targetNameElement.ValueKind != JsonValueKind.String
             || targetNameElement.GetString() is not { Length: > 0 } targetName
             || !root.TryGetProperty("targets", out var targets)
+            || targets.ValueKind != JsonValueKind.Object
             || !targets.TryGetProperty(targetName, out var target)
-            || !root.TryGetProperty("libraries", out var libraries))
+            || target.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("libraries", out var libraries)
+            || libraries.ValueKind != JsonValueKind.Object)
         {
             throw new InvalidDataException($"Invalid RimWorld dependency manifest: {dependencyFile}");
         }
@@ -77,11 +83,13 @@ internal static class GameAssemblyCatalog
         return runtimeAssets.EnumerateObject()
             .Select(asset => asset.Name)
             .Where(name => name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
-            .Select(name => Path.GetFileName(name));
+            .Select(name => Path.GetFileName(name.Replace('\\', '/')));
     }
 
     private static bool IsRuntimePack(JsonElement libraries, string libraryName) =>
         libraries.TryGetProperty(libraryName, out var metadata)
+        && metadata.ValueKind == JsonValueKind.Object
         && metadata.TryGetProperty("type", out var libraryType)
+        && libraryType.ValueKind == JsonValueKind.String
         && string.Equals(libraryType.GetString(), "runtimepack", StringComparison.OrdinalIgnoreCase);
 }

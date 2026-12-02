@@ -63,12 +63,14 @@ public sealed class ModCatalog(RimWorldLocator locator)
         return packs;
     }
 
-    /// <summary>依 packageId 找出一個已安裝的 Mod。</summary>
+    /// <summary>依 packageId 找出一個已安裝的 Mod；同 packageId 時優先選本機 Mods 目錄。</summary>
     public ModInfo Find(string packageId)
     {
         var normalised = packageId.Trim().ToLowerInvariant();
+        var matches = Installed().Where(m => m.PackageId == normalised).ToList();
 
-        return Installed().FirstOrDefault(m => m.PackageId == normalised)
+        return matches.FirstOrDefault(m => m.Source == "local")
+            ?? matches.FirstOrDefault()
             ?? throw new KeyNotFoundException($"Installed mod not found: {packageId}");
     }
 

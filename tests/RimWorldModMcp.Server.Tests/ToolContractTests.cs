@@ -100,6 +100,26 @@ public sealed partial class ToolContractTests
         Assert.Contains("wait_seconds", error.Message);
     }
 
+    [Test]
+    public async Task UnknownArgumentsAreRejectedForZeroParameterTools()
+    {
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => _server.CallAsync("rimworld_status", new Dictionary<string, object?> { ["bogus"] = true }));
+
+        Assert.Contains("Unknown parameter(s) for rimworld_status: bogus", error.Message);
+        Assert.Contains("This tool takes no parameters.", error.Message);
+    }
+
+    [Test]
+    public async Task ListInstalledModsReturnsStructuredEmptyListWithoutGame()
+    {
+        var result = await _server.CallAsync("list_installed_mods");
+
+        Assert.Equal(0, result.GetProperty("count").GetInt32());
+        Assert.Equal(0, result.GetProperty("total").GetInt32());
+        Assert.False(result.GetProperty("limit_reached").GetBoolean());
+    }
+
     /// <summary>驗證經 MCP 傳輸後的四個旗標及 JSON 型別，避免 SDK 預設值掩蓋缺漏。</summary>
     [Test]
     public async Task EveryToolDeclaresAllFourBooleanHintsMatchingItsBehavior()

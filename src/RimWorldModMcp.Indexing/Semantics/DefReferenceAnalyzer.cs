@@ -92,8 +92,8 @@ public static class DefReferenceAnalyzer
     {
         foreach (var element in root.Descendants())
         {
-            // 自己的 defName 宣告不算引用。
-            if (element.Name.LocalName == "defName")
+            // 自己的 defName 宣告與敘述文字（label／description）不算 Def 引用。
+            if (element.Name.LocalName is "defName" or "label" or "description")
             {
                 continue;
             }
@@ -145,8 +145,15 @@ public static class DefReferenceAnalyzer
     /// 根節點不是 ＜Defs＞ 的也不算。檔案路徑相對於 Mod 目錄，版本資料夾（例如 1.6/）從路徑就看得出來。
     /// </para>
     /// </summary>
+    private const long MaxModXmlBytes = 16L * 1024 * 1024;
+
     public static IReadOnlyList<DefReferenceCandidate> FindInModXml(string modPath, string defName, int limit)
     {
+        if (limit <= 0 || string.IsNullOrWhiteSpace(defName) || !Directory.Exists(modPath))
+        {
+            return [];
+        }
+
         var found = new List<DefReferenceCandidate>();
 
         foreach (var file in Directory.EnumerateFiles(modPath, "*.xml", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
@@ -162,6 +169,11 @@ public static class DefReferenceAnalyzer
 
             try
             {
+                if (new FileInfo(file).Length > MaxModXmlBytes)
+                {
+                    continue;
+                }
+
                 var text = File.ReadAllText(file);
 
                 if (!text.Contains(defName, StringComparison.Ordinal))
@@ -169,7 +181,11 @@ public static class DefReferenceAnalyzer
                     continue;
                 }
 
-                root = XDocument.Parse(text, LoadOptions.SetLineInfo).Root;
+                var settings = RimWorldModMcp.Core.Platform.SafeXml.CreateReaderSettings();
+                settings.MaxCharactersInDocument = MaxModXmlBytes;
+                using var stringReader = new StringReader(text);
+                using var xmlReader = XmlReader.Create(stringReader, settings);
+                root = XDocument.Load(xmlReader, LoadOptions.SetLineInfo).Root;
             }
             catch (Exception e) when (e is IOException or XmlException or UnauthorizedAccessException)
             {

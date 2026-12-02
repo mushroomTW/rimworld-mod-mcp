@@ -50,8 +50,8 @@ public sealed class AssemblySymbolReader
             var type = reader.GetTypeDefinition(handle);
             var name = reader.GetString(type.Name);
 
-            // 編譯器產生的型別（lambda 閉包、迭代器狀態機等）對使用者沒有意義。
-            if (name.StartsWith('<') || name == "<Module>")
+            // 編譯器產生的型別（含 <PrivateImplementationDetails> 底下的巢狀結構）對使用者沒有意義。
+            if (IsCompilerGeneratedType(reader, type, name))
             {
                 continue;
             }
@@ -189,9 +189,12 @@ public sealed class AssemblySymbolReader
             }
 
             string returnType;
+            System.Collections.Immutable.ImmutableArray<string> parameterTypes;
             try
             {
-                returnType = property.DecodeSignature(SignatureTypeProvider.Instance, context).ReturnType;
+                var propertySignature = property.DecodeSignature(SignatureTypeProvider.Instance, context);
+                returnType = propertySignature.ReturnType;
+                parameterTypes = propertySignature.ParameterTypes;
             }
             catch (BadImageFormatException)
             {
@@ -199,6 +202,9 @@ public sealed class AssemblySymbolReader
             }
 
             var (parts, accessibility, isStatic) = AnalyzePropertyAccessors(reader, property);
+            var indexerSuffix = parameterTypes.Length > 0
+                ? $"[{string.Join(", ", parameterTypes)}]"
+                : string.Empty;
 
             symbols.Add(new SymbolRecord
             {
@@ -208,7 +214,7 @@ public sealed class AssemblySymbolReader
                 Kind = SymbolKind.Property,
                 ParentFqn = typeFqn,
                 MetadataToken = MetadataTokens.GetToken(handle),
-                Signature = $"{returnType} {name} {{ {string.Join(' ', parts)} }}",
+                Signature = $"{returnType} {name}{indexerSuffix} {{ {string.Join(' ', parts)} }}",
                 Accessibility = accessibility,
                 IsStatic = isStatic,
             });
@@ -483,6 +489,27 @@ public sealed class AssemblySymbolReader
         };
     }
 
+    private static bool IsCompilerGeneratedType(MetadataReader reader, TypeDefinition type, string name)
+    {
+        if (name.StartsWith('<') || name == "<Module>")
+        {
+            return true;
+        }
+
+        var current = type;
+        for (var depth = 0; current.IsNested && depth < 64; depth++)
+        {
+            current = reader.GetTypeDefinition(current.GetDeclaringType());
+            var enclosingName = reader.GetString(current.Name);
+            if (enclosingName.StartsWith('<'))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static string TypeSignature(
         SymbolKind kind,
         string fqn,
@@ -498,12 +525,12 @@ public sealed class AssemblySymbolReader
         }
         else
         {
-            if (type.Attributes.HasFlag(TypeAttributes.Abstract))
+            if (type.Attributes.HasFlag(TypeAttributes.Abstract) && kind != SymbolKind.Interface)
             {
                 modifiers.Add("abstract");
             }
 
-            if (type.Attributes.HasFlag(TypeAttributes.Sealed) && kind is not (SymbolKind.Enum or SymbolKind.Struct))
+            if (type.Attributes.HasFlag(TypeAttributes.Sealed) && kind is not (SymbolKind.Enum or SymbolKind.Struct or SymbolKind.Delegate))
             {
                 modifiers.Add("sealed");
             }

@@ -38,4 +38,4 @@ export RIMWORLD_MANAGED_DIR="$HOME/.steam/steam/steamapps/common/RimWorld"
 dotnet build ./bridge/Source/RimWorldModMcp.Bridge.csproj -c Release
 ```
 
-未設定 `RIMWORLD_MANAGED_DIR` 時，建置目標會主動中斷並提示缺少變數。為避免干擾無遊戲環境的 CI 與一般開發流程，Bridge 在 `RimWorldModMcp.slnx` 中預設標記為不建置，CI 亦不包含此專案。
+未設定 `RIMWORLD_MANAGED_DIR` 時，專案會自動退回使用 `Krafs.Rimworld.Ref` 參考套件以支援無遊戲環境的 CI 編譯驗證；若已設定 `RIMWORLD_MANAGED_DIR` 則直接參考本機遊戲組件。Bridge 在 `RimWorldModMcp.slnx` 中預設標記為不建置，由 CI 獨立編譯驗證。

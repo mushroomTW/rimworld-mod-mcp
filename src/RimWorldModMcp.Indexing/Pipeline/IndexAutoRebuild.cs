@@ -62,7 +62,9 @@ public sealed class IndexAutoRebuild(
                 {
                     builder.Rebuild();
                 }
-                catch (Exception e) when (e is LockHeldException or IOException or UnauthorizedAccessException)
+                catch (Exception e) when (
+                    e is LockHeldException or IOException or UnauthorizedAccessException
+                    || (e is Microsoft.Data.Sqlite.SqliteException se && Storage.SqliteCorruption.IsTransientBusy(se)))
                 {
                     // 另一個行程正在重建，或遊戲正在更新、檔案被鎖：暫時性的。
                     // 讓這次查詢照舊用現有索引，一個檢查間隔後再試，而不是每個查詢工具都跟著失敗。

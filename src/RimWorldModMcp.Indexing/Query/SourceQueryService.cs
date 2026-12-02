@@ -74,7 +74,6 @@ public static class SourceQueryService
         WHERE source_fts MATCH $match
           AND s.assembly NOT LIKE 'mod:%'
         ORDER BY rank
-        LIMIT $limit OFFSET $offset
         """;
 
     private const string FtsCustomAssemblySql = """
@@ -84,7 +83,6 @@ public static class SourceQueryService
         WHERE source_fts MATCH $match
           AND s.assembly LIKE $assembly ESCAPE '\'
         ORDER BY rank
-        LIMIT $limit OFFSET $offset
         """;
 
     private const string FtsPathDefaultSql = """
@@ -95,7 +93,6 @@ public static class SourceQueryService
           AND s.path LIKE $path ESCAPE '\'
           AND s.assembly NOT LIKE 'mod:%'
         ORDER BY rank
-        LIMIT $limit OFFSET $offset
         """;
 
     private const string FtsPathCustomAssemblySql = """
@@ -106,21 +103,20 @@ public static class SourceQueryService
           AND s.path LIKE $path ESCAPE '\'
           AND s.assembly LIKE $assembly ESCAPE '\'
         ORDER BY rank
-        LIMIT $limit OFFSET $offset
         """;
 
     private const string ScanDefaultSql = """
         SELECT assembly, path, text
         FROM source_file s
         WHERE s.assembly NOT LIKE 'mod:%'
-        LIMIT $limit OFFSET $offset
+        ORDER BY s.id
         """;
 
     private const string ScanCustomAssemblySql = """
         SELECT assembly, path, text
         FROM source_file s
         WHERE s.assembly LIKE $assembly ESCAPE '\'
-        LIMIT $limit OFFSET $offset
+        ORDER BY s.id
         """;
 
     private const string ScanPathDefaultSql = """
@@ -128,7 +124,7 @@ public static class SourceQueryService
         FROM source_file s
         WHERE s.path LIKE $path ESCAPE '\'
           AND s.assembly NOT LIKE 'mod:%'
-        LIMIT $limit OFFSET $offset
+        ORDER BY s.id
         """;
 
     private const string ScanPathCustomAssemblySql = """
@@ -136,16 +132,24 @@ public static class SourceQueryService
         FROM source_file s
         WHERE s.path LIKE $path ESCAPE '\'
           AND s.assembly LIKE $assembly ESCAPE '\'
-        LIMIT $limit OFFSET $offset
+        ORDER BY s.id
         """;
+
+    private const int MaxPatternLength = 2048;
 
     public static SourceSearchResult Search(
         SqliteConnection connection,
         string pattern,
         string? filePattern,
         int limit,
-        string? assemblyLike = null)
+        string? assemblyLike = null,
+        CancellationToken cancellationToken = default)
     {
+        if (pattern.Length > MaxPatternLength)
+        {
+            throw new ArgumentException($"Search pattern is too long ({pattern.Length} chars; max {MaxPatternLength}).", nameof(pattern));
+        }
+
         Regex regex;
 
         try
@@ -164,59 +168,78 @@ public static class SourceQueryService
         var results = new List<SourceHit>(Math.Min(cap, 128));
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
 
-        // F01：候選查詢分頁，直到命中上限或實際用完時間／容量預算。
-        // 固定只看前 limit*4 個檔時，目標在截斷點之後即靜默漏報（零筆＋未超預算）。
-        const int pageSize = 500;
+        // 單一串流 reader 逐檔處理：避免先物化 500 個整檔文字繞過 MaxCandidateChars 與 OFFSET O(N²)。
         var baseQuery = BuildCandidateQuery(pattern, filePattern, assemblyLike);
+        using var command = CreateCandidateCommand(connection, baseQuery);
+        using var reader = command.ExecuteReader();
         var consumed = 0L;
-        var offset = 0;
 
-        while (true)
+        while (reader.Read())
         {
-            var (page, hasMore) = QueryCandidatePage(connection, baseQuery, pageSize, offset);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            foreach (var (assembly, path, text) in page)
+            if (stopwatch.Elapsed > SearchBudget)
             {
-                if (stopwatch.Elapsed > SearchBudget)
-                {
-                    return new SourceSearchResult(results, BudgetExceeded: true, IncompleteReason: IncompleteTimeBudget);
-                }
-
-                consumed += text.Length;
-
-                if (consumed > MaxCandidateChars)
-                {
-                    return new SourceSearchResult(results, BudgetExceeded: true, IncompleteReason: IncompleteCandidateBytes);
-                }
-
-                if (ProcessCandidate(regex, assembly, path, text, results, cap))
-                {
-                    return new SourceSearchResult(results, BudgetExceeded: false);
-                }
+                return new SourceSearchResult(results, BudgetExceeded: true, IncompleteReason: IncompleteTimeBudget);
             }
 
-            if (!hasMore)
+            var assembly = reader.GetString(0);
+            var path = reader.GetString(1);
+            var text = reader.GetString(2);
+
+            consumed += text.Length;
+
+            if (consumed > MaxCandidateChars)
+            {
+                return new SourceSearchResult(results, BudgetExceeded: true, IncompleteReason: IncompleteCandidateBytes);
+            }
+
+            var outcome = ProcessCandidate(regex, assembly, path, text, results, cap, stopwatch, cancellationToken);
+
+            if (outcome == CandidateOutcome.TimeBudgetExceeded)
+            {
+                return new SourceSearchResult(results, BudgetExceeded: true, IncompleteReason: IncompleteTimeBudget);
+            }
+
+            if (outcome == CandidateOutcome.LimitReached)
             {
                 return new SourceSearchResult(results, BudgetExceeded: false);
             }
-
-            offset += pageSize;
         }
+
+        return new SourceSearchResult(results, BudgetExceeded: false);
     }
 
-    private static bool ProcessCandidate(
+    private enum CandidateOutcome
+    {
+        Continue,
+        LimitReached,
+        TimeBudgetExceeded,
+    }
+
+    private static CandidateOutcome ProcessCandidate(
         Regex regex,
         string assembly,
         string path,
         string text,
         List<SourceHit> results,
-        int cap)
+        int cap,
+        System.Diagnostics.Stopwatch stopwatch,
+        CancellationToken cancellationToken)
     {
         var line = 0;
 
         foreach (var raw in text.Split('\n'))
         {
             line++;
+
+            // 每行檢查時間預算與取消，避免單行慢回溯在 64 行批次內累積超過 20 秒總預算。
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (stopwatch.Elapsed > SearchBudget)
+            {
+                return CandidateOutcome.TimeBudgetExceeded;
+            }
 
             // Windows 上的反編譯輸出是 \r\n；殘留的 \r 會讓 $ 錨點永遠比對不到。
             var content = raw.TrimEnd('\r');
@@ -229,10 +252,6 @@ public static class SourceQueryService
             }
             catch (RegexMatchTimeoutException)
             {
-                // 單行超過 MatchTimeout 代表模式有災難性回溯。訊息要說「怎麼改」，
-                // 而不是只說「逾時」——呼叫端是 LLM，它會照著訊息調整模式。
-                // （RegexMatchTimeoutException 繼承 TimeoutException，
-                //   所以 ToolGuard 會把這個訊息原樣送達。）
                 throw new TimeoutException(
                     $"The pattern took longer than {MatchTimeout.TotalSeconds:0}s on a single line of {path}. "
                     + "Simplify it — prefer literal words (e.g. CurTimeSpeed) over nested quantifiers, "
@@ -254,11 +273,11 @@ public static class SourceQueryService
 
             if (results.Count >= cap)
             {
-                return true;
+                return CandidateOutcome.LimitReached;
             }
         }
 
-        return false;
+        return CandidateOutcome.Continue;
     }
 
     /// <summary>
@@ -319,17 +338,9 @@ public static class SourceQueryService
             hasAssembly);
     }
 
-    /// <summary>
-    /// 取一頁候選檔案。`hasMore` 為 true 代表後面還有未掃檔案。
-    /// 多取一筆偵測，避免恰好掃完時誤報不完整。
-    /// </summary>
-    private static (List<(string Assembly, string Path, string Text)> Page, bool HasMore) QueryCandidatePage(
-        SqliteConnection connection,
-        CandidateQuery baseQuery,
-        int pageSize,
-        int offset)
+    private static SqliteCommand CreateCandidateCommand(SqliteConnection connection, CandidateQuery baseQuery)
     {
-        using var command = connection.CreateCommand();
+        var command = connection.CreateCommand();
         command.CommandText = baseQuery.Kind switch
         {
             CandidateQueryKind.FtsDefault => FtsDefaultSql,
@@ -358,23 +369,7 @@ public static class SourceQueryService
             command.Parameters.AddWithValue(AssemblyParam, baseQuery.AssemblyLike!);
         }
 
-        command.Parameters.AddWithValue(LimitParam, pageSize + 1);
-        command.Parameters.AddWithValue(OffsetParam, offset);
-
-        using var reader = command.ExecuteReader();
-        var items = new List<(string Assembly, string Path, string Text)>(Math.Min(pageSize, 256));
-
-        while (reader.Read())
-        {
-            if (items.Count >= pageSize)
-            {
-                return (items, true);
-            }
-
-            items.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)));
-        }
-
-        return (items, false);
+        return command;
     }
 
     /// <summary>
@@ -432,24 +427,30 @@ public static class SourceQueryService
     /// </summary>
     private static List<string> SplitAlternation(string pattern)
     {
-        if (pattern.Length >= 3 && pattern[0] == '(' && pattern[1] != '?')
+        // 以迴圈剝除外層括號（避免深層巢狀括號觸發 StackOverflowException）。
+        while (pattern.Length >= 3 && pattern[0] == '(' && pattern[1] != '?')
         {
             var close = MatchingParen(pattern);
 
-            if (close == pattern.Length - 1)
+            if (close != pattern.Length - 1)
             {
-                return SplitAlternation(pattern[1..^1]);
+                break;
             }
+
+            pattern = pattern[1..^1];
         }
 
         var branches = new List<string>();
         var current = new System.Text.StringBuilder(pattern.Length);
         var escaped = false;
         var inClass = false;
+        var classStart = -1;
         var depth = 0;
 
-        foreach (var c in pattern)
+        for (var i = 0; i < pattern.Length; i++)
         {
+            var c = pattern[i];
+
             if (escaped)
             {
                 current.Append(c);
@@ -463,13 +464,15 @@ public static class SourceQueryService
                     current.Append(c);
                     escaped = true;
                     break;
-                case '[':
+                case '[' when !inClass:
                     current.Append(c);
                     inClass = true;
+                    classStart = i;
                     break;
-                case ']':
+                case ']' when inClass && !IsLiteralClassClosingBracket(pattern, classStart, i):
                     current.Append(c);
                     inClass = false;
+                    classStart = -1;
                     break;
                 case '(' when !inClass:
                     current.Append(c);
@@ -498,12 +501,17 @@ public static class SourceQueryService
         return branches;
     }
 
+    /// <summary>標準 regex 語法中，字元類剛開頭的 `[]...]` 或 `[^]...]` 的第一個 `]` 是字面字元而非結尾。</summary>
+    private static bool IsLiteralClassClosingBracket(string pattern, int classStart, int index)
+        => index == classStart + 1 || (index == classStart + 2 && pattern[classStart + 1] == '^');
+
     /// <summary><paramref name="pattern"/>[0] 的 ( 對應的閉括號位置；找不到回 -1。</summary>
     private static int MatchingParen(string pattern)
     {
         var depth = 0;
         var escaped = false;
         var inClass = false;
+        var classStart = -1;
 
         for (var i = 0; i < pattern.Length; i++)
         {
@@ -520,11 +528,13 @@ public static class SourceQueryService
                 case '\\':
                     escaped = true;
                     break;
-                case '[':
+                case '[' when !inClass:
                     inClass = true;
+                    classStart = i;
                     break;
-                case ']':
+                case ']' when inClass && !IsLiteralClassClosingBracket(pattern, classStart, i):
                     inClass = false;
+                    classStart = -1;
                     break;
                 case '(' when !inClass:
                     depth++;
@@ -605,10 +615,12 @@ public static class SourceQueryService
         (@"\\[pP]\{[^}]*\}", " "),
         // \b \s \. \x41 A 等跳脫序列：整個換成分隔，不能只拿掉反斜線。
         (@"\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|.)", " "),
-        // 字元類 [abc]：只需其中一個字元，裡面的字面不是必定出現。
-        (@"\[[^\]]*\]", " "),
+        // 字元類 [abc]、[]a]、[^]a]：只需其中一個字元，裡面的字面不是必定出現。
+        (@"\[\^?\]?[^\]]*\]", " "),
         // 註解群組 (?#...)：內容不是來源文字。
         (@"\(\?#[^)]*\)", " "),
+        // 純內聯選項群組 (?i) (?imnsx-m)：本身不消耗字元，整組換成分隔，避免把旗標字母抽成必現詞。
+        (@"\(\?[imnsx-]+\)", " "),
     ];
 
     /// <summary>反覆套用到不再變化，每一輪都只處理最內層（不含括號）的群組。</summary>
@@ -616,20 +628,22 @@ public static class SourceQueryService
     [
         // 具名群組 (?<name>...) (?'name'...) (?P<name>...)：群組名稱不是來源文字，
         // 只剝掉名稱前綴、保留群組內容（(?<capture>RenderZone) 必然出現 RenderZone）。
-        (@"\(\?<'?[A-Za-z_][A-Za-z0-9_]*'?>", "("),
+        (@"\(\?<[A-Za-z_][A-Za-z0-9_]*>", "("),
+        (@"\(\?'[A-Za-z_][A-Za-z0-9_]*'", "("),
         (@"\(\?P<[A-Za-z_][A-Za-z0-9_]*>", "("),
-        // lookaround (?=Bar) (?!Bar) (?<=Bar) (?<!Bar)：內容是條件不是必定出現，
-        // 抽成必要關鍵字會把符合目標的檔案濾掉（Foo(?!Bar) 把 Bar 當必現詞）。
+        // 帶作用域的內聯選項群組 (?i:...) 與原子群組 (?>...)：剝掉前綴、保留內容。
+        (@"\(\?(?:[imnsx-]+:|>)", "("),
+        // lookaround (?=Bar) (?!Bar) (?<=Bar) (?<!Bar) 與條件群組 (?(...)...)：內容不是必定出現。
         (@"\(\?(?:[=!]|<[=!])(?:[^()]|\([^()]*\))*\)", " "),
+        (@"\(\?\([^)]*\)(?:[^()]|\([^()]*\))*\)", " "),
         // 含 alternation 的群組 (Foo|Bar)：其中一支可以不出現，整個群組都不是必定出現。
         // 要在前面那些只處理單一「原子」的規則之後，否則 Foo(Bar|Baz) 會先被吃成半截。
         (@"\([^()]*\|[^()]*\)(?:\?|\*|\{0,?\d*\})?", " "),
         // 可選的群組 (Foo)? (Foo)* (Foo){0,2}：整個群組可以不出現。
         (@"\([^()]*\)(?:\?|\*|\{0,?\d*\})", " "),
         // 其餘不可省略、不含 alternation 的最內層群組 (Bar)、(?:Bar)：內容必定出現，
-        // 拆掉括號讓外層群組變成「不含巢狀」，下一輪的可選／alternation 規則才認得出來。
-        // lookaround 已在前面移除，這裡再排除一次以免把條件內容拆成必現詞。
-        (@"\((?!\?(?:[=!]|<[=!]))(?:\?:)?([^()|]*)\)(?![?*]|\{0)", "$1"),
+        // 排除任何未識別的 (?...) 以防將語法字母誤抽成必現詞。
+        (@"\((?!\?(?!:))(?:\?:)?([^()|]*)\)(?![?*]|\{0)", "$1"),
     ];
 
     /// <summary>群組處理完之後才套用：元字元一旦換成分隔，括號結構就不見了。</summary>

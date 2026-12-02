@@ -68,12 +68,23 @@ public sealed class StoreDirectories
     /// <summary>各測試場次的狀態目錄，一個 run_id 一個子目錄。</summary>
     public string SessionsDirectory => Path.Combine(DataHome, "sessions");
 
+    /// <summary>各測試場次的狀態目錄（不建立目錄，供唯讀查詢使用）。</summary>
+    public string SessionsDirectoryPath => Path.Combine(_dataRoot, "sessions");
+
     /// <summary>
     /// 某個場次專屬的目錄配置：DataHome 換成 sessions/&lt;runId&gt;，
     /// 於是場次狀態、診斷、遊戲狀態與 bridge token 各場分開，
     /// 而那些 store 不必知道有多個場次。
     /// </summary>
-    public StoreDirectories ForSession(string runId) => new(Path.Combine(_dataRoot, "sessions", runId), _cacheRoot);
+    public StoreDirectories ForSession(string runId)
+    {
+        if (!Platform.PathText.IsSafePathSegment(runId))
+        {
+            throw new ArgumentException($"Invalid session run_id: {runId}", nameof(runId));
+        }
+
+        return new(Path.Combine(_dataRoot, "sessions", runId), _cacheRoot);
+    }
 
     public string IndexDirectory => Path.Combine(CacheHome, "index");
 
@@ -102,7 +113,7 @@ public sealed class StoreDirectories
             ? Environment.GetEnvironmentVariable("XDG_CACHE_HOME")
             : Environment.GetEnvironmentVariable("XDG_DATA_HOME");
 
-        if (!string.IsNullOrWhiteSpace(xdg))
+        if (!string.IsNullOrWhiteSpace(xdg) && Path.IsPathFullyQualified(xdg))
         {
             return xdg;
         }

@@ -43,7 +43,7 @@ public static class AtomicJson
                 stream.Flush(flushToDisk: durable);
             }
 
-            File.Move(temporary, path, overwrite: true);
+            MoveWithRetry(temporary, path);
         }
         catch
         {
@@ -51,7 +51,7 @@ public static class AtomicJson
             {
                 File.Delete(temporary);
             }
-            catch (IOException)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
                 // 清理失敗不應遮蔽原本的錯誤。
             }
@@ -60,23 +60,59 @@ public static class AtomicJson
         }
     }
 
+    private const int MaxTransientRetries = 5;
+    private const int TransientRetryDelayMs = 15;
+
+    private static void MoveWithRetry(string source, string destination)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Move(source, destination, overwrite: true);
+                return;
+            }
+            catch (Exception e) when (attempt < MaxTransientRetries - 1 && e is IOException or UnauthorizedAccessException)
+            {
+                // Windows 上另一行程正在讀檔時 MoveFileExW 會短暫失敗；短暫重試即可收斂。
+                Thread.Sleep(TransientRetryDelayMs);
+            }
+        }
+    }
+
     /// <summary>
     /// 安全讀取狀態檔；若檔案不存在、正在被寫入鎖定、或內容破損時回傳預設值（null）。
     /// </summary>
     public static T? Read<T>(string path, JsonSerializerOptions? options = null)
     {
-        try
+        for (var attempt = 0; attempt < MaxTransientRetries; attempt++)
         {
-            if (!File.Exists(path))
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    return default;
+                }
+
+                // 允許與寫入置換並行（FileShare.Delete 降低 Windows 上 File.Move 衝突機率）。
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                return JsonSerializer.Deserialize<T>(stream, options);
+            }
+            catch (JsonException)
             {
                 return default;
             }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == MaxTransientRetries - 1)
+                {
+                    return default;
+                }
 
-            return JsonSerializer.Deserialize<T>(File.ReadAllText(path), options);
+                Thread.Sleep(TransientRetryDelayMs);
+            }
         }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
-        {
-            return default;
-        }
+
+        return default;
     }
 }

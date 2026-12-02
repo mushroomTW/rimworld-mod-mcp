@@ -44,6 +44,11 @@ public static class DirectoryLink
 
     public static void EnsureLink(string linkPath, string targetPath)
     {
+        if (!HasOwnedPrefix(linkPath))
+        {
+            throw new ArgumentException($"Link path must start with '{LinkPrefix}': {linkPath}", nameof(linkPath));
+        }
+
         var target = Path.GetFullPath(targetPath);
 
         if (!Directory.Exists(target))
@@ -58,8 +63,8 @@ public static class DirectoryLink
         }
 
         // 走到這裡代表路徑被別的東西占著——可能是使用者自己的 Mod 目錄，
-        // 也可能是指向別處的舊連結。兩種都不允許覆寫。
-        if (Directory.Exists(linkPath) || File.Exists(linkPath))
+        // 也可能是指向別處的舊連結（包含斷裂的 symlink）。兩種都不允許覆寫。
+        if (PathOccupied(linkPath))
         {
             throw new IOException($"Refusing to overwrite existing path: {linkPath}");
         }
@@ -85,9 +90,12 @@ public static class DirectoryLink
         var info = new DirectoryInfo(linkPath);
 
         // 第二重：必須真的是 reparse point / symlink。
-        // 注意 Windows 的 junction 在 .NET 與 Python 都不會被當成 symlink，
-        // 所以判定基準是 ReparsePoint 屬性而不是「是不是 symlink」。
-        if (!info.Exists || !info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+        // 注意 Windows 的 junction 在 .NET 不會被當成 symlink，而 Unix 上斷裂的 symlink
+        // 的 Exists 會是 false，所以要同時看 LinkTarget（底層 lstat/readlink）與 ReparsePoint。
+        var isLink = info.LinkTarget is not null
+            || (info.Exists && info.Attributes.HasFlag(FileAttributes.ReparsePoint));
+
+        if (!isLink)
         {
             return false;
         }
@@ -103,10 +111,11 @@ public static class DirectoryLink
         {
             var expected = Normalise(targetPath);
 
-            // 先比對「直接目標」，也就是當初寫進 reparse point 的原始字串。
+            // 先比對「直接目標」，也就是當初寫進 reparse point 的原始字串（斷裂連結也能解析）。
             var immediate = info.ResolveLinkTarget(returnFinalTarget: false);
+            var immediatePath = immediate?.FullName ?? ResolveRawLinkTarget(linkPath, info.LinkTarget);
 
-            if (immediate is not null && PathsEqual(Normalise(immediate.FullName), expected))
+            if (immediatePath is not null && PathsEqual(Normalise(immediatePath), expected))
             {
                 return true;
             }
@@ -128,21 +137,65 @@ public static class DirectoryLink
         }
     }
 
+    private static string? ResolveRawLinkTarget(string linkPath, string? linkTarget)
+    {
+        if (string.IsNullOrEmpty(linkTarget))
+        {
+            return null;
+        }
+
+        if (Path.IsPathRooted(linkTarget))
+        {
+            return linkTarget;
+        }
+
+        var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(linkPath)));
+        return parent is null ? linkTarget : Path.Combine(parent, linkTarget);
+    }
+
+    private static bool PathOccupied(string path)
+        => Directory.Exists(path) || File.Exists(path) || new DirectoryInfo(path).LinkTarget is not null;
+
     /// <summary>把預期目標本身也完全解析一次，讓兩邊站在同一個基準上比對。</summary>
     private static string FinalTargetOf(string path)
     {
         try
         {
-            var info = new DirectoryInfo(path);
+            var full = Normalise(path);
+            var current = new DirectoryInfo(full);
+            var trailing = new Stack<string>();
 
-            if (info.Exists && info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            // 沿父目錄向上尋找最近的 reparse point / symlink（例如 macOS 的 /tmp -> /private/tmp），
+            // 解析後再拼回剩餘相對路徑。
+            while (current is not null)
             {
-                return info.ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? path;
+                if (current.LinkTarget is not null || (current.Exists && current.Attributes.HasFlag(FileAttributes.ReparsePoint)))
+                {
+                    var resolved = current.ResolveLinkTarget(returnFinalTarget: true)?.FullName;
+
+                    if (resolved is not null)
+                    {
+                        var combined = resolved;
+
+                        while (trailing.Count > 0)
+                        {
+                            combined = Path.Combine(combined, trailing.Pop());
+                        }
+
+                        return combined;
+                    }
+                }
+
+                if (current.Parent is null)
+                {
+                    break;
+                }
+
+                trailing.Push(current.Name);
+                current = current.Parent;
             }
 
-            // 目標本身不是連結時，仍可能位於被重新導向的路徑底下。
-            // 用實際存在的父目錄回推真實位置。
-            return info.Exists ? info.FullName : path;
+            return full;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -160,9 +213,9 @@ public static class DirectoryLink
     {
         if (!IsOwnedLink(linkPath, targetPath))
         {
-            // 路徑上什麼都沒有＝已清乾淨；有東西但不是自家連結＝拒絕碰，
+            // 路徑上什麼都沒有＝已清乾淨；有東西（含斷裂的外部 symlink）但不是自家連結＝拒絕碰，
             // 但要讓呼叫端知道那裡佔著一個不是我們的東西。
-            return Directory.Exists(linkPath) || File.Exists(linkPath)
+            return PathOccupied(linkPath)
                 ? LinkRemoval.NotOurs
                 : LinkRemoval.Removed;
         }

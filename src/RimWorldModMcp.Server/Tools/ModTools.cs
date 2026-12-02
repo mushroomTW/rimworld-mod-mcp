@@ -23,8 +23,10 @@ public sealed class ModTools(ModCatalog catalog)
         [Description("Skip N matches.")]
         int offset = 0,
         [Description("Include path, dependencies, load order, incompatibilities, supported_versions.")]
-        bool include_details = false) => ToolGuard.Run(() =>
+        bool include_details = false,
+        CancellationToken cancellationToken = default) => ToolGuard.Run(() =>
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var mods = catalog.Installed().ToList();
 
         if (include_builtin)

@@ -38,9 +38,9 @@ public sealed class DaemonBootstrapper(
             return (Unavailable(port, "Could not start the diagnostics daemon subprocess."), null);
         }
 
-        var deadline = DateTime.UtcNow + StartupTimeout;
+        var elapsed = Stopwatch.StartNew();
 
-        while (DateTime.UtcNow < deadline)
+        while (elapsed.Elapsed < StartupTimeout)
         {
             if (process.HasExited)
             {
@@ -117,18 +117,15 @@ public sealed class DaemonBootstrapper(
 
     /// <summary>自述檔記錄的啟動時間與實際程序是否吻合（容忍一秒的檔案往返精度差）。</summary>
     private bool StartTimeMatches(DaemonRecord record)
-    {
-        var recorded = record.StartTimeUtc;
-        var actual = processes.StartTimeUtc(record.Pid);
+        => StartTimesMatch(record.StartTimeUtc, processes.StartTimeUtc(record.Pid));
 
-        if (recorded is null || actual is null)
-        {
-            // 任一邊拿不到就退回「只比 PID」的既有行為。
-            return true;
-        }
-
-        return Math.Abs((recorded.Value - actual.Value).TotalSeconds) <= 1;
-    }
+    /// <summary>
+    /// 比對記錄的啟動時間與實際程序啟動時間（容忍一秒的往返精度差）。
+    /// 舊格式未記啟動時間時退回只比 PID；明確記有啟動時間但讀不到實際時間（如被高權限程序重用）時視為不吻合。
+    /// </summary>
+    internal static bool StartTimesMatch(DateTime? recorded, DateTime? actual)
+        => recorded is null
+           || (actual is not null && Math.Abs((recorded.Value - actual.Value).TotalSeconds) <= 1);
 
     private static DaemonState Unavailable(int port, string reason) => new()
     {
@@ -154,10 +151,6 @@ public sealed class DaemonBootstrapper(
         var startInfo = new ProcessStartInfo(executable)
         {
             UseShellExecute = false,
-            // 不重導：沒有人讀這兩條管線。daemon 輸出量小，但緩衝區一旦填滿
-            // 就會永久阻塞——與遊戲行程同一個教訓。
-            RedirectStandardOutput = false,
-            RedirectStandardError = false,
             CreateNoWindow = true,
         };
 
@@ -170,7 +163,8 @@ public sealed class DaemonBootstrapper(
 
         try
         {
-            return Process.Start(startInfo);
+            // 隔開標準輸出入：避免長駐 daemon 繼承 MCP server 的 stdio 管線，造成 client 關閉卡死或 JSON-RPC 污染。
+            return GameLauncher.StartDetached(startInfo);
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
         {

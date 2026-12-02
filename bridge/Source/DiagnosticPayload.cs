@@ -38,6 +38,8 @@ namespace RimWorldModMcp.Bridge
         internal static void WriteText(Utf8JsonWriter json, string name, string? value)
             => json.WriteString(name, value ?? string.Empty);
 
+        private const int MaxRetainedBufferBytes = 64 * 1024;
+
         /// <summary>
         /// 把 <paramref name="writeProperties"/> 寫出的欄位包成一個 JSON 物件，回傳單行字串。
         /// 欄位值以 <paramref name="state"/> 傳入，讓呼叫端用 static lambda，不必每次配置 closure。
@@ -56,7 +58,15 @@ namespace RimWorldModMcp.Bridge
             json.WriteEndObject();
             json.Flush();
 
-            return Encoding.UTF8.GetString(target.WrittenSpan);
+            var result = Encoding.UTF8.GetString(target.WrittenSpan);
+
+            // 偶發超長訊息後釋放過大的 ThreadStatic 緩衝區，避免長期佔用記憶體。
+            if (target.Capacity > MaxRetainedBufferBytes)
+            {
+                buffer = new ArrayBufferWriter<byte>(256);
+            }
+
+            return result;
         }
     }
 }

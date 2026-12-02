@@ -89,9 +89,11 @@ internal static partial class WindowsJunction
         // UNC 路徑（\\server\share）的 NT 形式是 \??\UNC\server\share——
         // 直接前綴 \??\ 會做出一個「建得起來但解析不了」的 junction，
         // owned-link 判定隨之失敗，清理時它會被跳過而永久留在 Mods 目錄。
-        var substituteName = targetPath.StartsWith(@"\\", StringComparison.Ordinal)
-            ? @"\??\UNC\" + targetPath[2..]
-            : @"\??\" + targetPath;
+        var substituteName = targetPath.StartsWith(@"\\?\", StringComparison.Ordinal)
+            ? @"\??\" + targetPath[4..]
+            : targetPath.StartsWith(@"\\", StringComparison.Ordinal)
+                ? @"\??\UNC\" + targetPath[2..]
+                : @"\??\" + targetPath;
         var substituteBytes = Encoding.Unicode.GetBytes(substituteName);
         var printBytes = Encoding.Unicode.GetBytes(targetPath);
 

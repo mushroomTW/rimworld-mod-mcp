@@ -22,17 +22,22 @@ internal static class UnknownArgumentFilter
         {
             if (request.MatchedPrimitive is McpServerTool tool
                 && request.Params?.Arguments is { Count: > 0 } arguments
-                && tool.ProtocolTool.InputSchema.ValueKind == JsonValueKind.Object
-                && tool.ProtocolTool.InputSchema.TryGetProperty("properties", out var properties))
+                && tool.ProtocolTool.InputSchema.ValueKind == JsonValueKind.Object)
             {
-                var known = properties.EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+                var known = tool.ProtocolTool.InputSchema.TryGetProperty("properties", out var properties)
+                    && properties.ValueKind == JsonValueKind.Object
+                    ? properties.EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal)
+                    : new HashSet<string>(StringComparer.Ordinal);
                 var unknown = arguments.Keys.Where(k => !known.Contains(k)).ToList();
 
                 if (unknown.Count > 0)
                 {
+                    var validHint = known.Count == 0
+                        ? "This tool takes no parameters."
+                        : $"Valid parameters: {string.Join(", ", known.Order(StringComparer.Ordinal))}.";
+
                     throw new McpException(
-                        $"Unknown parameter(s) for {tool.ProtocolTool.Name}: {string.Join(", ", unknown)}. "
-                        + $"Valid parameters: {string.Join(", ", known.Order(StringComparer.Ordinal))}.");
+                        $"Unknown parameter(s) for {tool.ProtocolTool.Name}: {string.Join(", ", unknown)}. {validHint}");
                 }
             }
 

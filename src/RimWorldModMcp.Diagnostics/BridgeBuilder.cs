@@ -79,7 +79,16 @@ public sealed class BridgeBuilder(StoreDirectories store, RimWorldLocator locato
             return new BridgeBuild(false, null, false, $"Bridge project file not found: {project} ({fallbackReason}).");
         }
 
-        var stamp = SourceStamp(sourceDirectory, managed);
+        string stamp;
+
+        try
+        {
+            stamp = SourceStamp(sourceDirectory, managed);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return new BridgeBuild(false, null, false, $"Failed to read Bridge source files: {e.Message}");
+        }
 
         // 原始碼與遊戲組件都沒變就沿用既有建置，省下每次測試幾秒鐘。
         if (ReadStamp(stampFile) == stamp && RequiredAssemblies.All(name => File.Exists(Path.Combine(assemblies, name))))
@@ -97,7 +106,16 @@ public sealed class BridgeBuilder(StoreDirectories store, RimWorldLocator locato
     /// <summary>把預編譯的 DLL 與 About/ 複製進快取目錄。檔案沒變就不重複複製。</summary>
     internal static BridgeBuild EnsurePrebuilt(string sourceDirectory, string prebuilt, string modDirectory, string assemblies, string stampFile)
     {
-        var stamp = "prebuilt:" + FileStamp(Directory.EnumerateFiles(prebuilt).Concat(Directory.EnumerateFiles(Path.Combine(sourceDirectory, "About"))));
+        string stamp;
+
+        try
+        {
+            stamp = "prebuilt:" + FileStamp(Directory.EnumerateFiles(prebuilt).Concat(Directory.EnumerateFiles(Path.Combine(sourceDirectory, "About"))));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return new BridgeBuild(false, null, false, $"Failed to inspect the prebuilt Bridge: {e.Message}");
+        }
 
         if (ReadStamp(stampFile) == stamp && RequiredAssemblies.All(name => File.Exists(Path.Combine(assemblies, name))))
         {
@@ -106,7 +124,7 @@ public sealed class BridgeBuilder(StoreDirectories store, RimWorldLocator locato
 
         try
         {
-            Directory.CreateDirectory(assemblies);
+            CleanDirectory(assemblies);
             CopyMetadata(sourceDirectory, modDirectory);
 
             foreach (var file in Directory.GetFiles(prebuilt, "*.dll"))
@@ -132,14 +150,13 @@ public sealed class BridgeBuilder(StoreDirectories store, RimWorldLocator locato
         string stampFile,
         string stamp)
     {
-        Directory.CreateDirectory(assemblies);
-
         // 原始碼先複製進快取目錄再建置，bin/obj 才會落在快取而不是工具的
         // 安裝位置——以 dotnet tool 全域安裝時，安裝目錄不一定可寫。
         var cachedProject = Path.Combine(modDirectory, SourceDir, "RimWorldModMcp.Bridge.csproj");
 
         try
         {
+            CleanDirectory(assemblies);
             CopyMetadata(sourceDirectory, modDirectory);
             CopySources(sourceDirectory, modDirectory);
         }
@@ -170,20 +187,20 @@ public sealed class BridgeBuilder(StoreDirectories store, RimWorldLocator locato
             {
                 File.Copy(file, Path.Combine(assemblies, Path.GetFileName(file)), overwrite: true);
             }
+
+            var missing = RequiredAssemblies.Where(name => !File.Exists(Path.Combine(assemblies, name))).ToList();
+
+            if (missing.Count > 0)
+            {
+                return new BridgeBuild(false, null, false, $"Bridge build is missing assemblies: {string.Join(", ", missing)}");
+            }
+
+            File.WriteAllText(stampFile, stamp, new UTF8Encoding(false));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return new BridgeBuild(false, null, false, $"Failed to copy Bridge assemblies: {e.Message}");
         }
-
-        var missing = RequiredAssemblies.Where(name => !File.Exists(Path.Combine(assemblies, name))).ToList();
-
-        if (missing.Count > 0)
-        {
-            return new BridgeBuild(false, null, false, $"Bridge build is missing assemblies: {string.Join(", ", missing)}");
-        }
-
-        File.WriteAllText(stampFile, stamp, new UTF8Encoding(false));
 
         return new BridgeBuild(true, modDirectory, true, null, "built");
     }
@@ -192,7 +209,8 @@ public sealed class BridgeBuilder(StoreDirectories store, RimWorldLocator locato
     {
         try
         {
-            var execution = DotnetHost.RunBuild(project, managedDirectory: managedDirectory);
+            // 工作目錄固定在快取專案旁，避免受 MCP server 目前工作目錄的 global.json 干擾。
+            var execution = DotnetHost.RunBuild(project, workingDirectory: Path.GetDirectoryName(project), managedDirectory: managedDirectory);
             var combined = (execution.Stderr + Environment.NewLine + execution.Stdout).Trim();
 
             // 錯誤訊息取尾端就好，前面多半是還原套件的雜訊。
@@ -202,6 +220,16 @@ public sealed class BridgeBuilder(StoreDirectories store, RimWorldLocator locato
         {
             return (false, e.Message);
         }
+    }
+
+    private static void CleanDirectory(string directory)
+    {
+        if (Directory.Exists(directory))
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+
+        Directory.CreateDirectory(directory);
     }
 
     /// <summary>找出建置輸出目錄。不假設 TFM 子目錄名稱，直接找含有 Bridge DLL 的那一層。</summary>
@@ -249,7 +277,8 @@ public sealed class BridgeBuilder(StoreDirectories store, RimWorldLocator locato
         var sourceRoot = Path.Combine(sourceDirectory, SourceDir);
         var targetRoot = Path.Combine(modDirectory, SourceDir);
 
-        Directory.CreateDirectory(targetRoot);
+        // 先清空舊快取原始碼（排除 bin/obj 可保留增量編譯，但直接重清最能杜絕改名／刪除的舊 .cs 殘留）。
+        CleanDirectory(targetRoot);
 
         foreach (var file in Directory.EnumerateFiles(sourceRoot, "*", SearchOption.AllDirectories))
         {
@@ -276,8 +305,8 @@ public sealed class BridgeBuilder(StoreDirectories store, RimWorldLocator locato
         var builder = new StringBuilder();
 
         foreach (var file in Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.AllDirectories)
-            .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
-                        && !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+            .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                        && !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
             .Order(StringComparer.Ordinal))
         {
             var info = new FileInfo(file);

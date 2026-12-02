@@ -30,8 +30,12 @@ public sealed class TestCycleTools(
         [Description("Hide window via -NoWindow (still renders; suppresses crash dialogs).")]
         bool no_window = true,
         [Description("Zero volume in isolated Prefs.xml (needs existing Prefs.xml).")]
-        bool mute = true) => ToolGuard.Run(() =>
-        ToResult(testCycle.Start(path, companion_mods, quicktest, seed_config, no_window, mute), game: null));
+        bool mute = true,
+        CancellationToken cancellationToken = default) => ToolGuard.Run(() =>
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ToResult(testCycle.Start(path, companion_mods, quicktest, seed_config, no_window, mute), game: null);
+    });
 
     [McpServerTool(Name = "test_status", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description("Report session bridge/daemon health and in-game state (null until bridge connects). Use wait_for_state=Playing to block until loaded.")]
@@ -59,17 +63,32 @@ public sealed class TestCycleTools(
         {
             // 與 list_test_diagnostics 相同的理由：daemon 是另一個行程寫檔，只能輪詢，
             // 但把輪詢留在 server 端，agent 的一次呼叫就抵過原本十次「到了沒」。
-            var deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(wait_seconds, 0, 50));
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            var budget = TimeSpan.FromSeconds(Math.Clamp(wait_seconds, 0, 50));
 
-            while (!Reached(state, target) && DateTimeOffset.UtcNow < deadline)
+            while (!Reached(state, target) && elapsed.Elapsed < budget)
             {
+                // 場次已停止或目錄被移除時立刻跳出，不必空等滿 50 秒。
+                if (!registry.Exists(session.RunId))
+                {
+                    return ToResult(TestSession.Idle, game: null);
+                }
+
+                var current = registry.Sessions(session.RunId).Read();
+                if (current.State is not ("starting" or "running"))
+                {
+                    return ToResult(current, state);
+                }
+
                 await Task.Delay(500, cancellationToken).ConfigureAwait(false);
                 state = gameState.Read();
             }
         }
 
-        // 狀態在等待期間可能已改變（例如被停止），回傳時重讀一次。
-        return ToResult(testCycle.Status(session.RunId), state);
+        // 狀態在等待期間可能已改變（例如被停止或清除），回傳時安全重讀。
+        return registry.Exists(session.RunId)
+            ? ToResult(testCycle.Status(session.RunId), state)
+            : ToResult(TestSession.Idle, game: null);
     });
 
     private static bool Reached(GameStateRecord? state, string target)
@@ -83,8 +102,10 @@ public sealed class TestCycleTools(
         [Description("Also kill the game process.")]
         bool terminate_game = false,
         [Description(RunIdDescription)]
-        string? run_id = null) => ToolGuard.Run(() =>
+        string? run_id = null,
+        CancellationToken cancellationToken = default) => ToolGuard.Run(() =>
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!confirm)
         {
             // 補一個參數就能重試的情境，訊息必須送達呼叫端。
@@ -137,10 +158,10 @@ public sealed class TestCycleTools(
 
         var textLimit = Math.Clamp(max_text_length, 100, 20000);
 
-        // crash loop 可以在幾秒內產生數千筆診斷，一定要有筆數上限——
+        // crash loop 可以在幾秒內產生數千筆診斷，一定要有筆數與總回應字元上限——
         // 這是所有查詢型工具裡最容易爆量的一個。
         var effectiveLimit = Math.Clamp(limit, 1, 500);
-        var (page, last) = OldestFirstPage(records, effectiveLimit);
+        var (page, last) = OldestFirstPage(records, effectiveLimit, textLimit);
 
         // error_count / warning_count 是整個場次的**累計**數：不受 since_at 影響，
         // 也不受保留容量上限影響。數「保留中的紀錄」是錯的——crash loop 會在幾秒內
@@ -164,13 +185,16 @@ public sealed class TestCycleTools(
         };
     });
 
+    /// <summary>單次 list_test_diagnostics 回應的總文字預算，避免 limit=500 × max_text_length=20000 產出 10 MB 回應。</summary>
+    private const int MaxTotalDiagnosticChars = 512 * 1024;
+
     /// <summary>
     /// 依 (At, Sequence) 由舊到新取一頁。複合鍵保證同毫秒的整批有穩定全序，
-    /// 切頁不會把同毫秒的筆整批帶上或漏掉，<paramref name="limit"/> 因此是硬上限。
+    /// 切頁不會把同毫秒的筆整批帶上或漏掉，<paramref name="limit"/> 與總字元預算因此是硬上限。
     /// 回傳頁尾那筆當作下一頁的游標。
     /// </summary>
     private static (List<DiagnosticRecord> Page, DiagnosticRecord? Cursor) OldestFirstPage(
-        IReadOnlyList<DiagnosticRecord> records, int limit)
+        IReadOnlyList<DiagnosticRecord> records, int limit, int textLimit)
     {
         if (records.Count == 0)
         {
@@ -178,7 +202,28 @@ public sealed class TestCycleTools(
         }
 
         var ordered = records.OrderBy(r => r.At).ThenBy(r => r.Sequence).ToList();
-        var page = ordered.Count <= limit ? ordered : ordered[..limit];
+        var page = new List<DiagnosticRecord>(Math.Min(ordered.Count, limit));
+        var totalChars = 0;
+
+        foreach (var record in ordered)
+        {
+            if (page.Count >= limit)
+            {
+                break;
+            }
+
+            var entryChars = Math.Min(record.FirstLine.Length, textLimit)
+                + (record.Text == record.FirstLine ? 0 : Math.Min(record.Text.Length, textLimit));
+
+            // 至少保留第一筆，避免單筆超過預算導致游標永遠不前進。
+            if (page.Count > 0 && totalChars + entryChars > MaxTotalDiagnosticChars)
+            {
+                break;
+            }
+
+            page.Add(record);
+            totalChars += entryChars;
+        }
 
         return (page, page[^1]);
     }
@@ -247,10 +292,10 @@ public sealed class TestCycleTools(
     {
         Hash = record.Hash,
         Type = record.Type,
-        FirstLine = record.FirstLine,
+        FirstLine = record.FirstLine.Length > maxTextLength ? record.FirstLine[..maxTextLength] : record.FirstLine,
         // 單行診斷的 text 就是 first_line，重複送一次沒有意義。
         Text = FormatDiagnosticText(record.Text, record.FirstLine, maxTextLength),
-        TextTruncated = record.Text != record.FirstLine && record.Text.Length > maxTextLength,
+        TextTruncated = record.FirstLine.Length > maxTextLength || (record.Text != record.FirstLine && record.Text.Length > maxTextLength),
         Source = record.Source,
         RunId = record.RunId,
         Count = record.Count,

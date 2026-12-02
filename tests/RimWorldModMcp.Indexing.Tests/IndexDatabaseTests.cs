@@ -53,6 +53,31 @@ public sealed class IndexDatabaseTests : IDisposable
     }
 
     [Test]
+    public void CheckReportsUnusableOnCorruptDatabaseWithoutDeletingIt()
+    {
+        var database = NewDatabase();
+
+        using (var connection = database.Open())
+        {
+            IndexMetaRepository.Set(connection, "fingerprint", "before");
+        }
+
+        SqliteConnection.ClearAllPools();
+
+        using (var file = new FileStream(database.DatabasePath, FileMode.Open, FileAccess.Write, FileShare.None))
+        {
+            file.SetLength(100);
+        }
+
+        File.Delete(database.DatabasePath + "-wal");
+        File.Delete(database.DatabasePath + "-shm");
+
+        var fresh = NewDatabase();
+        Assert.Equal(IndexDatabase.Health.Unusable, fresh.Check());
+        Assert.Equal(100, new FileInfo(database.DatabasePath).Length);
+    }
+
+    [Test]
     public void ResetRemovesEveryFileAndTheNextOpenStartsClean()
     {
         var database = NewDatabase();

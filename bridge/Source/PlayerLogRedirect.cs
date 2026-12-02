@@ -50,6 +50,12 @@ namespace RimWorldModMcp.Bridge
                     var oldPath = pathField.GetValue(null) as string;
                     oldWriter.Flush();
 
+                    // 防同檔自我附加：若 oldPath 與 target 指向同一個檔案，跳過換檔以免 CopyTo 無限膨脹寫爆磁碟。
+                    if (oldPath != null && PathsEqual(oldPath, target))
+                    {
+                        return null;
+                    }
+
                     var stream = new FileStream(target, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
                     try
                     {
@@ -62,7 +68,7 @@ namespace RimWorldModMcp.Bridge
                             }
                         }
 
-                        var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = false };
+                        var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = oldWriter.AutoFlush };
                         writer.Flush();
                         writerField.SetValue(null, writer);
                         pathField.SetValue(null, target);
@@ -73,7 +79,16 @@ namespace RimWorldModMcp.Bridge
                         throw;
                     }
 
-                    oldWriter.Dispose();
+                    // 已經成功切換 writer 與 path，釋放舊 writer 失敗不應誤報換檔失敗。
+                    try
+                    {
+                        oldWriter.Dispose();
+                    }
+                    catch
+                    {
+                        // 忽略舊 writer 關閉過程中的非關鍵例外。
+                    }
+
                     return null;
                 }
                 finally
@@ -85,6 +100,15 @@ namespace RimWorldModMcp.Bridge
             {
                 return e.GetType().Name + ": " + e.Message;
             }
+        }
+
+        private static bool PathsEqual(string left, string right)
+        {
+            var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            return string.Equals(
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)),
+                comparison);
         }
     }
 }

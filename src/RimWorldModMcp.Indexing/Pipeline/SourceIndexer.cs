@@ -26,7 +26,7 @@ public sealed record SourceIndexProgress(bool Running, bool Completed, int Files
 /// <paramref name="locks"/> 有值時，背景索引以跨行程鎖互斥：同一台機器常同時開著好幾個 server，
 /// 各自看到「沒建完、本行程也沒在跑」就會各跑一份，重複反編譯同一批組件並互搶寫鎖。
 /// </remarks>
-public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locator, CriticalSectionLock? locks = null)
+public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locator, CriticalSectionLock? locks = null) : IDisposable
 {
     /// <summary>背景原始碼索引的跨行程鎖名。</summary>
     public const string LockName = "source-index";
@@ -35,6 +35,25 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
     private Task? _current;
     private CancellationTokenSource? _cancellation;
     private SourceIndexProgress _progress = new(false, false, 0, 0, null);
+    private bool _restartPending;
+    private bool _disposed;
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+            _restartPending = false;
+        }
+
+        Cancel();
+
+        lock (_gate)
+        {
+            _cancellation?.Dispose();
+            _cancellation = null;
+        }
+    }
 
     /// <summary>每批寫入的檔案數。200 個反編譯檔約數 MB，交易只持續毫秒級。</summary>
     private const int BatchSize = 200;
@@ -89,21 +108,57 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
     {
         lock (_gate)
         {
-            if (_current is { IsCompleted: false })
+            if (_disposed)
             {
                 return _progress;
             }
 
-            // 保留 CTS 才有辦法叫停——沒有它，rebuild_index 清空 source_file 時
-            // 上一輪背景索引還在往裡寫，而且沒有任何路徑能停止它。
-            _cancellation?.Dispose();
-            _cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var token = _cancellation.Token;
+            if (_current is { IsCompleted: false })
+            {
+                // 若上一輪已被 Cancel() 仍在收尾，記下待重啟旗標，待它結束後自動接續新世代索引。
+                if (_cancellation is { IsCancellationRequested: true })
+                {
+                    _restartPending = true;
+                }
 
-            _progress = new SourceIndexProgress(true, false, 0, 0, null);
-            _current = Task.Run(() => RunExclusive(token), token);
+                return _progress;
+            }
 
-            return _progress;
+            _restartPending = false;
+            return StartNewLocked(cancellationToken);
+        }
+    }
+
+    private SourceIndexProgress StartNewLocked(CancellationToken cancellationToken)
+    {
+        // 保留 CTS 才有辦法叫停——沒有它，rebuild_index 清空 source_file 時
+        // 上一輪背景索引還在往裡寫，而且沒有任何路徑能停止它。
+        _cancellation?.Dispose();
+        _cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = _cancellation.Token;
+
+        _progress = new SourceIndexProgress(true, false, 0, 0, null);
+        _current = Task.Run(() => RunAndChain(token), token);
+
+        return _progress;
+    }
+
+    private void RunAndChain(CancellationToken token)
+    {
+        try
+        {
+            RunExclusive(token);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (_restartPending && !_disposed)
+                {
+                    _restartPending = false;
+                    StartNewLocked(CancellationToken.None);
+                }
+            }
         }
     }
 
@@ -163,7 +218,8 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
     public SourceIndexProgress Run(CancellationToken cancellationToken = default)
     {
         var stopwatch = Stopwatch.StartNew();
-        var indexed = 0;
+        IndexingContext? context = null;
+        string? generation = null;
 
         try
         {
@@ -179,8 +235,8 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
             using var connection = database.Open();
 
             IndexMetaRepository.Set(connection, SourceIndexErrorKey, string.Empty);
-            var generation = IndexMetaRepository.Get(connection, GenerationKey);
-            var context = new IndexingContext(connection, decompiler, generation, stopwatch, cancellationToken);
+            generation = IndexMetaRepository.Get(connection, GenerationKey);
+            context = new IndexingContext(connection, decompiler, generation, stopwatch, cancellationToken);
 
             foreach (var assembly in GameAssemblyCatalog.Find(paths.ManagedDir))
             {
@@ -246,13 +302,19 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
         catch (OperationCanceledException)
         {
             stopwatch.Stop();
-            return Report(new SourceIndexProgress(false, false, indexed, stopwatch.ElapsedMilliseconds, "cancelled"));
+            return Report(new SourceIndexProgress(false, false, context?.Indexed ?? 0, stopwatch.ElapsedMilliseconds, "cancelled"));
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException e) when (SqliteCorruption.IsTransientBusy(e))
+        {
+            // 跨行程寫鎖衝突屬暫時性：不污染 source_index_error，讓下一次查詢自然重試。
+            stopwatch.Stop();
+            return Report(new SourceIndexProgress(false, false, context?.Indexed ?? 0, stopwatch.ElapsedMilliseconds, e.Message));
         }
         catch (Exception e)
         {
             stopwatch.Stop();
-            PersistError(e.Message);
-            return Report(new SourceIndexProgress(false, false, indexed, stopwatch.ElapsedMilliseconds, e.Message));
+            PersistError(generation, e.Message);
+            return Report(new SourceIndexProgress(false, false, context?.Indexed ?? 0, stopwatch.ElapsedMilliseconds, e.Message));
         }
     }
 
@@ -299,26 +361,53 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
         // 部分成功的快取仍可能缺檔，下次重試才是安全選項。
         string? assemblyUnavailable = null;
         var localSkipped = 0;
+        var superseded = false;
 
-        foreach (var file in context.Decompiler.DecompileAll(
+        // 使用串流回呼逐型別分批寫入，避免整顆 Assembly-CSharp 同時留在記憶體裡。
+        context.Decompiler.DecompileAll(
             assembly,
+            onType: (path, text) =>
+            {
+                if (superseded)
+                {
+                    return;
+                }
+
+                batch.Add((path, text));
+
+                if (batch.Count >= BatchSize)
+                {
+                    var written = WriteIfCurrent(context.Connection, context.Generation, name, batch);
+
+                    if (written < 0)
+                    {
+                        superseded = true;
+                        batch.Clear();
+                        return;
+                    }
+
+                    context.Indexed += written;
+                    Report(new SourceIndexProgress(true, false, context.Indexed, context.Stopwatch.ElapsedMilliseconds, null));
+                }
+            },
             onUnavailable: reason => assemblyUnavailable ??= reason,
             onTypeSkipped: _ => localSkipped++,
-            cancellationToken: context.CancellationToken))
-        {
-            batch.Add(file);
-
-            if (batch.Count >= BatchSize)
-            {
-                var written = Write(context.Connection, name, batch);
-                context.Indexed += written;
-                Report(new SourceIndexProgress(true, false, context.Indexed, context.Stopwatch.ElapsedMilliseconds, null));
-            }
-        }
+            cancellationToken: context.CancellationToken);
 
         context.SkippedTypes += localSkipped;
 
-        var tail = Write(context.Connection, name, batch);
+        if (superseded)
+        {
+            return false;
+        }
+
+        var tail = WriteIfCurrent(context.Connection, context.Generation, name, batch);
+
+        if (tail < 0)
+        {
+            return false;
+        }
+
         context.Indexed += tail;
 
         if (assemblyUnavailable is not null)
@@ -331,38 +420,41 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
         return CommitIfCurrent(context.Connection, context.Generation, c => IndexMetaRepository.Set(c, doneKey, stamp));
     }
 
-    private static int Write(Microsoft.Data.Sqlite.SqliteConnection connection, string assembly, List<(string Path, string Text)> batch)
+    private static int WriteIfCurrent(
+        Microsoft.Data.Sqlite.SqliteConnection connection,
+        string? generation,
+        string assembly,
+        List<(string Path, string Text)> batch)
     {
         if (batch.Count == 0)
         {
             return 0;
         }
 
-        using (var transaction = connection.BeginTransaction())
-        {
-            foreach (var (path, text) in batch)
-            {
-                SourceFileRepository.Insert(connection, assembly, path, text);
-            }
-
-            transaction.Commit();
-        }
-
         var written = batch.Count;
+        var committed = CommitIfCurrent(connection, generation, c => SourceFileRepository.InsertBatch(c, assembly, batch));
+
         batch.Clear();
-        return written;
+        return committed ? written : -1;
     }
 
     /// <summary>
-    /// 把失敗原因寫進 index_meta。行程內的 _progress 在重啟後就消失了，
-    /// 沒有這一步，使用者只會看到 source_indexed 一直是 false 而永遠等不到原因。
+    /// 把失敗原因寫進 index_meta。僅在世代未變更時寫入，避免舊世代失敗污染新重建的索引。
     /// </summary>
-    private void PersistError(string message)
+    private void PersistError(string? generation, string message)
     {
         try
         {
             using var connection = database.Open();
-            IndexMetaRepository.Set(connection, SourceIndexErrorKey, message);
+
+            if (generation is null)
+            {
+                IndexMetaRepository.Set(connection, SourceIndexErrorKey, message);
+            }
+            else
+            {
+                CommitIfCurrent(connection, generation, c => IndexMetaRepository.Set(c, SourceIndexErrorKey, message));
+            }
         }
         catch (Exception e) when (e is Microsoft.Data.Sqlite.SqliteException or IOException)
         {

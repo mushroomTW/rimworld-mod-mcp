@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   # 平台契約在三個 OS 上都必須真的執行：junction 與程序語意在各平台不同，
   # 只在一個平台跑等於失去防護。
@@ -14,21 +17,30 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '10.x'
       - run: dotnet test tests/RimWorldModMcp.PlatformContracts.Tests --configuration Release
 
-  # 其餘測試與平台無關，跑一次就夠。
+  # 核心、索引、診斷與伺服器測試在三平台都執行，並一併驗證 Bridge 原始碼編譯。
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '10.x'
       - run: dotnet build RimWorldModMcp.slnx --configuration Release
+      - run: dotnet build bridge/Source/RimWorldModMcp.Bridge.csproj --configuration Release
       - run: dotnet test tests/RimWorldModMcp.Core.Tests --configuration Release --no-build
       - run: dotnet test tests/RimWorldModMcp.Indexing.Tests --configuration Release --no-build
       - run: dotnet test tests/RimWorldModMcp.Diagnostics.Tests --configuration Release --no-build
@@ -43,32 +55,49 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '10.x'
       - run: dotnet pack src/RimWorldModMcp.Server --configuration Release -o ./nupkg
-      # Bridge 以原始碼隨工具發佈、run_test_cycle 時就地建置；原始碼必須在套件裡。
+      # Bridge 以原始碼隨工具發佈、run_test_cycle 時就地建置；原始碼與 server.json 版本號必須正確。
       # 用 python 讀 zip：三個 runner 都有 python3，unzip 在 windows 的 bash 不保證有。
       - run: |
           python3 - <<'EOF'
-          import glob, sys, zipfile
+          import glob, json, re, sys, zipfile
+          with open("src/RimWorldModMcp.Server/RimWorldModMcp.Server.csproj", encoding="utf-8") as f:
+              match = re.search(r"<Version>([^<]+)</Version>", f.read())
+          assert match, "Missing <Version> in RimWorldModMcp.Server.csproj"
+          csproj_version = match.group(1).strip()
+
           package = zipfile.ZipFile(glob.glob("nupkg/*.nupkg")[0])
           names = set(package.namelist())
-          missing = [f for f in ("About/About.xml", "Source/RimWorldModMcp.Bridge.csproj", "Source/BridgeMod.cs")
-                     if f"tools/net10.0/any/bridge/{f}" not in names]
+          required_bridge = (
+              "About/About.xml",
+              "Source/RimWorldModMcp.Bridge.csproj",
+              "Source/BridgeMod.cs",
+              "Source/PlayerLogRedirect.cs",
+              "Source/DiagnosticPayload.cs",
+              "Source/GameStatePayload.cs",
+          )
+          missing = [f for f in required_bridge if f"tools/net10.0/any/bridge/{f}" not in names]
           if missing:
               sys.exit(f"bridge files missing from package: {missing}")
+
+          server_json = json.loads(package.read(".mcp/server.json").decode("utf-8"))
+          if server_json.get("version") != csproj_version or server_json["packages"][0].get("version") != csproj_version:
+              sys.exit(f".mcp/server.json version mismatch: expected {csproj_version}, got {server_json}")
           EOF
         shell: bash
       # 版本號讀自 csproj，升版時不必同步改這裡。
       - run: |
-          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/RimWorldModMcp.Server/RimWorldModMcp.Server.csproj | head -n1)
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/RimWorldModMcp.Server/RimWorldModMcp.Server.csproj | head -n1 | tr -d '\r')
           dotnet tool install -g RimWorldModMcp --add-source ./nupkg --version "$version"
         shell: bash
-      # detect 在沒有安裝 RimWorld 的 runner 上會回傳非零，這是預期的；
-      # 這裡要驗的是工具能啟動、相依能解析。
-      - run: rimworld-mod-mcp detect || true
+      # 驗證 detect 退出碼（0 或 1），並經 stdio 呼叫 rimworld_status 實測原生 SQLite 可載入。
+      - run: python3 .github/scripts/smoke_test.py rimworld-mod-mcp
         shell: bash
 
   # main 上的測試全數通過後，若 csproj 的版本號還沒有對應標籤就建立標籤並派送 Release。
@@ -77,13 +106,16 @@ jobs:
     needs: [platform-contracts, test, pack]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-tag
+      cancel-in-progress: false
     permissions:
       contents: write
       actions: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: |
-          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/RimWorldModMcp.Server/RimWorldModMcp.Server.csproj | head -n1)
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/RimWorldModMcp.Server/RimWorldModMcp.Server.csproj | head -n1 | tr -d '\r')
           [ -n "$version" ] || { echo "找不到 <Version>"; exit 1; }
           tag="v$version"
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then

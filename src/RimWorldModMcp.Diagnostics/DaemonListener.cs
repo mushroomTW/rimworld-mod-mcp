@@ -45,8 +45,11 @@ public sealed class DaemonListener(
     /// </summary>
     private const int MaxLineBytes = 256 * 1024;
 
-    /// <summary>同時處理的連線數上限；超過的連線排隊等待。</summary>
-    private static readonly SemaphoreSlim ConnectionThrottle = new(32, 32);
+    /// <summary>同時處理的連線數上限；超過時立即拒收，避免無上限堆積 socket handle。</summary>
+    private const int MaxConcurrentConnections = 32;
+
+    /// <summary>尚未通過 token 驗證的連線容忍時間，避免未驗證連線長期佔用連線額度。</summary>
+    private static readonly TimeSpan MaxAuthTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// 單一連線的閒置逾時。開著不送資料的連線不能永久佔住資源。
@@ -67,9 +70,11 @@ public sealed class DaemonListener(
     {
         // 日誌監看必須獨立於 TCP 綁定：埠被佔用時仍要收集 Player.log，
         // 否則 Bridge 與 Player.log 診斷會同時遺失（F02）。
-        var tailing = SuperviseTailersAsync(cancellationToken);
+        using var tailingCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var tailing = SuperviseTailersAsync(tailingCts.Token);
 
         TcpListener? listener = null;
+        using var throttle = new SemaphoreSlim(MaxConcurrentConnections, MaxConcurrentConnections);
 
         try
         {
@@ -79,10 +84,14 @@ public sealed class DaemonListener(
             {
                 listener.Start();
             }
-            catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse)
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied)
             {
-                // 埠被其他程式佔用：進入僅日誌模式，Bridge 不可用但 Player.log 仍 tail。
+                // 埠被其他程式佔用或受 Windows 系統保留區段限制：進入僅日誌模式，Bridge 不可用但 Player.log 仍 tail。
                 // 自述檔照寫，Bootstrapper 才能認出這是自己人並回報降級狀態，而不是誤報 unavailable。
+                var reason = e.SocketErrorCode == SocketError.AccessDenied
+                    ? $"Port {bridgePort} is blocked or reserved by the OS (AccessDenied); the Bridge cannot report diagnostics. Player.log tailing remains active."
+                    : $"Port {bridgePort} is held by a non-service process; the Bridge cannot report diagnostics. Player.log tailing remains active.";
+
                 records.Write(new DaemonRecord
                 {
                     Pid = Environment.ProcessId,
@@ -90,7 +99,7 @@ public sealed class DaemonListener(
                     StartedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                     StartTimeUtc = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(),
                     Mode = DaemonRecord.ModeLogOnly,
-                    Reason = $"Port {bridgePort} is held by a non-service process; the Bridge cannot report diagnostics. Player.log tailing remains active.",
+                    Reason = reason,
                 });
 
                 await tailing;
@@ -119,8 +128,15 @@ public sealed class DaemonListener(
                     break;
                 }
 
+                // 超過同時連線上限時立即拒收關閉，避免無上限堆積 socket 與 async state machine。
+                if (!throttle.Wait(0))
+                {
+                    client.Dispose();
+                    continue;
+                }
+
                 // 每個連線各自處理，一個壞掉的連線不影響其他連線。
-                _ = HandleAsync(client, cancellationToken);
+                _ = HandleAsync(client, throttle, cancellationToken);
             }
 
             await tailing;
@@ -128,26 +144,34 @@ public sealed class DaemonListener(
         finally
         {
             listener?.Stop();
+            await tailingCts.CancelAsync().ConfigureAwait(false);
+
+            try
+            {
+                await tailing.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 關閉時取消監督迴圈屬正常路徑。
+            }
+
             records.ClearIfOwnedBy(Environment.ProcessId);
         }
     }
 
-    private async Task HandleAsync(TcpClient client, CancellationToken cancellationToken)
+    private async Task HandleAsync(TcpClient client, SemaphoreSlim throttle, CancellationToken cancellationToken)
     {
         using (client)
         {
-            // 節流：fire-and-forget 的連線處理若沒有上限，開一萬條連線
-            // 就能耗盡 socket handle 與執行緒池。
-            await ConnectionThrottle.WaitAsync(cancellationToken).ConfigureAwait(false);
-
             try
             {
                 // 連線與遊戲行程同生共死，一條連線只屬於一個場次：第一行通過驗證時
                 // 依 token 找出場次並綁定，之後不再逐行查目錄——錯誤風暴時那是每行一次磁碟讀取。
                 SessionBinding? binding = null;
+                var authTimeout = _readTimeout < MaxAuthTimeout ? _readTimeout : MaxAuthTimeout;
 
                 using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutSource.CancelAfter(_readTimeout);
+                timeoutSource.CancelAfter(authTimeout);
 
                 await foreach (var line in ReadLinesAsync(client.GetStream(), timeoutSource.Token).ConfigureAwait(false))
                 {
@@ -156,9 +180,13 @@ public sealed class DaemonListener(
                     timeoutSource.CancelAfter(Timeout.InfiniteTimeSpan);
                     binding = Accept(line, binding);
 
-                    // 逾時是「閒置」逾時：每收到一行就重新計時。不重設的話，
-                    // Bridge 的長連線一到 2 分鐘就被切，切斷後它的第一次寫入
-                    // 通常仍成功（資料進了送出緩衝區才收到 RST），那一筆就靜默遺失。
+                    // 首行未通過驗證（無效 JSON 或無效 token）立即斷線，防止未驗證連線無限續命佔用名額。
+                    if (binding is null)
+                    {
+                        break;
+                    }
+
+                    // 逾時是「閒置」逾時：每收到一行已驗證資料就重新計時。
                     timeoutSource.CancelAfter(_readTimeout);
                 }
             }
@@ -173,7 +201,14 @@ public sealed class DaemonListener(
             }
             finally
             {
-                ConnectionThrottle.Release();
+                try
+                {
+                    throttle.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // daemon 正在關閉，throttle 已隨 RunAsync 釋放。
+                }
             }
         }
     }
@@ -188,7 +223,7 @@ public sealed class DaemonListener(
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var buffer = new byte[8192];
-        var line = new MemoryStream();
+        using var line = new MemoryStream();
         var oversized = false;
 
         while (true)
@@ -197,6 +232,11 @@ public sealed class DaemonListener(
 
             if (read == 0)
             {
+                if (!oversized && line.Length > 0)
+                {
+                    yield return Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimEnd('\r');
+                }
+
                 break;
             }
 
@@ -209,9 +249,11 @@ public sealed class DaemonListener(
                     continue;
                 }
 
-                if (!oversized)
+                var chunkLength = i - start;
+
+                if (!oversized && line.Length + chunkLength <= MaxLineBytes)
                 {
-                    await line.WriteAsync(buffer.AsMemory(start, i - start), cancellationToken).ConfigureAwait(false);
+                    await line.WriteAsync(buffer.AsMemory(start, chunkLength), cancellationToken).ConfigureAwait(false);
                     yield return Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimEnd('\r');
                 }
 
@@ -232,28 +274,27 @@ public sealed class DaemonListener(
         ReadOnlyMemory<byte> chunk,
         CancellationToken cancellationToken)
     {
-        await line.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
-        if (line.Length > MaxLineBytes)
+        if (line.Length + chunk.Length > MaxLineBytes)
         {
             // 超長行整行作廢，直到下一個換行為止。
             line.SetLength(0);
             return true;
         }
 
+        await line.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
         return false;
     }
 
     /// <summary>
-    /// 驗證並收下一行 NDJSON，回傳連線綁定的場次（尚未綁定時為 null）。
-    /// 任何一項不通過就安靜丟棄，不中斷連線。
+    /// 驗證並收下一行 NDJSON，回傳連線綁定的場次（尚未綁定或 token 已撤銷時為 null）。
     /// </summary>
     internal SessionBinding? Accept(string line, SessionBinding? binding)
     {
-        JsonElement payload;
+        JsonDocument document;
 
         try
         {
-            payload = JsonDocument.Parse(line).RootElement;
+            document = JsonDocument.Parse(line);
         }
         catch (JsonException)
         {
@@ -261,44 +302,54 @@ public sealed class DaemonListener(
             return binding;
         }
 
-        if (payload.ValueKind != JsonValueKind.Object
-            || !payload.TryGetProperty("token", out var tokenElement)
-            || tokenElement.ValueKind != JsonValueKind.String
-            || tokenElement.GetString() is not { } token)
+        using (document)
         {
-            return binding;
-        }
+            var payload = document.RootElement;
 
-        if (binding is null)
-        {
-            // 沒有任何場次持有這個 token（場次已停止、或根本不是我們發的）就拒收。
-            if (registry.FindRunByToken(token) is not { } runId)
+            if (payload.ValueKind != JsonValueKind.Object
+                || !payload.TryGetProperty("token", out var tokenElement)
+                || tokenElement.ValueKind != JsonValueKind.String
+                || tokenElement.GetString() is not { } token)
             {
-                return null;
+                return binding;
             }
 
-            binding = new SessionBinding(token, runId, registry.Diagnostics(runId), registry.GameState(runId));
-        }
-        else if (!TokenEquals(token, binding.Token))
-        {
+            if (binding is null)
+            {
+                // 沒有任何場次持有這個 token（場次已停止、或根本不是我們發的）就拒收。
+                if (registry.FindRunByToken(token) is not { } runId)
+                {
+                    return null;
+                }
+
+                binding = new SessionBinding(token, runId, registry.Diagnostics(runId), registry.GameState(runId));
+            }
+            else if (!File.Exists(registry.BridgeTokenFilePath(binding.RunId)))
+            {
+                // 場次已停止（bridge-token 已被刪除）：終止綁定，防止舊連線持續注入或復活已刪場次目錄。
+                return null;
+            }
+            else if (!TokenEquals(token, binding.Token))
+            {
+                return binding;
+            }
+
+            if (!payload.TryGetProperty("type", out var type)
+                || type.ValueKind != JsonValueKind.String
+                || type.GetString() is not { } typeText)
+            {
+                return binding;
+            }
+
+            if (typeText == GameStateType)
+            {
+                HandleGameState(payload, binding);
+                return binding;
+            }
+
+            HandleDiagnostic(payload, typeText, binding);
             return binding;
         }
-
-        if (!payload.TryGetProperty("type", out var type)
-            || type.ValueKind != JsonValueKind.String
-            || type.GetString() is not { } typeText)
-        {
-            return binding;
-        }
-
-        if (typeText == GameStateType)
-        {
-            HandleGameState(payload, binding);
-            return binding;
-        }
-
-        HandleDiagnostic(payload, typeText, binding);
-        return binding;
     }
 
     private static void HandleGameState(JsonElement payload, SessionBinding binding)
@@ -330,7 +381,14 @@ public sealed class DaemonListener(
             : string.Empty;
 
         // 只取需要的欄位——token 到此為止，不會進入儲存或回應。
-        binding.Diagnostics.Add(typeText, firstLine, text, "bridge", binding.RunId);
+        try
+        {
+            binding.Diagnostics.Add(typeText, firstLine, text, "bridge", binding.RunId);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Windows 上與 MCP server 並發讀寫置換衝突時略過單筆，避免中斷整條 Bridge TCP 長連線。
+        }
     }
 
     /// <summary>每個欄位各自容錯：Bridge 版本較舊而少送某個欄位時，其餘欄位仍然可用。</summary>
@@ -393,9 +451,16 @@ public sealed class DaemonListener(
             do
             {
                 var active = registry.ReadAll()
-                    .Where(s => s.State is "starting" or "running" or "needs_cleanup")
+                    .Where(s => s.State is "starting" or "running")
                     .Select(s => s.RunId!)
                     .ToHashSet(StringComparer.Ordinal);
+
+                // 若某場次的監看任務意外結束（例如非預期 I/O 例外），收掉後重啟。
+                foreach (var runId in tailers.Where(kv => active.Contains(kv.Key) && kv.Value.Task.IsCompleted).Select(kv => kv.Key).ToList())
+                {
+                    await StopTailerAsync(tailers[runId]).ConfigureAwait(false);
+                    tailers.Remove(runId);
+                }
 
                 foreach (var runId in active.Where(id => !tailers.ContainsKey(id)))
                 {
@@ -423,18 +488,19 @@ public sealed class DaemonListener(
 
     private static async Task StopTailerAsync((CancellationTokenSource Cancel, Task Task) entry)
     {
-        await entry.Cancel.CancelAsync().ConfigureAwait(false);
-
         try
         {
+            await entry.Cancel.CancelAsync().ConfigureAwait(false);
             await entry.Task.ConfigureAwait(false);
         }
-        catch (Exception e) when (e is OperationCanceledException or IOException)
+        catch
         {
-            // 監看器結束時的例外不影響其他場次。
+            // 單一場次監看器結束時的例外（含取消、I/O、權限）絕不可拖垮其他場次的監督迴圈。
         }
-
-        entry.Cancel.Dispose();
+        finally
+        {
+            entry.Cancel.Dispose();
+        }
     }
 
     private static async Task<bool> WaitAsync(PeriodicTimer timer, CancellationToken cancellationToken)

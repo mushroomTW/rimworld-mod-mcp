@@ -48,6 +48,9 @@ public static partial class ProcessCommandLine
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const int ProcessCommandLineInformation = 60;
     private const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
+    private const int StatusBufferTooSmall = unchecked((int)0xC0000023);
+    private const int MaxBufferBytes = 1024 * 1024;
+    private const int MaxResizeAttempts = 3;
 
     /// <summary>
     /// NtQueryInformationProcess(ProcessCommandLineInformation) 直接回傳 UNICODE_STRING，
@@ -65,7 +68,7 @@ public static partial class ProcessCommandLine
 
         var length = 1024;
 
-        while (true)
+        for (var attempt = 0; attempt < MaxResizeAttempts; attempt++)
         {
             // 用非受控記憶體：回傳的 UNICODE_STRING.Buffer 指向這塊緩衝區內部，
             // 受控陣列在呼叫結束後可能被 GC 搬動。
@@ -75,7 +78,7 @@ public static partial class ProcessCommandLine
             {
                 var status = NtQueryInformationProcess(handle, ProcessCommandLineInformation, buffer, length, out var needed);
 
-                if (status == StatusInfoLengthMismatch && needed > length)
+                if (status is StatusInfoLengthMismatch or StatusBufferTooSmall && needed > length && needed <= MaxBufferBytes)
                 {
                     length = needed;
                     continue;
@@ -87,15 +90,23 @@ public static partial class ProcessCommandLine
                 }
 
                 // UNICODE_STRING：USHORT Length（位元組）、USHORT MaximumLength、對齊到指標大小後的 PWSTR Buffer。
-                var bytes = Marshal.ReadInt16(buffer);
+                var bytes = (ushort)Marshal.ReadInt16(buffer);
                 var text = Marshal.ReadIntPtr(buffer, IntPtr.Size);
-                return Marshal.PtrToStringUni(text, (ushort)bytes / 2);
+
+                if (bytes == 0 || text == IntPtr.Zero)
+                {
+                    return null;
+                }
+
+                return Marshal.PtrToStringUni(text, bytes / 2);
             }
             finally
             {
                 Marshal.FreeHGlobal(buffer);
             }
         }
+
+        return null;
     }
 
     /// <summary>macOS 沒有 /proc，改問 ps（-ww 取消欄寬截斷）。</summary>

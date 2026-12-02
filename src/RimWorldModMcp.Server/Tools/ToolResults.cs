@@ -386,6 +386,10 @@ public sealed record FindDefUsagesResult
     [JsonPropertyName("count")]
     public required int Count { get; init; }
 
+    /// <summary>True when at least one queried kind reached the per-kind limit.</summary>
+    [JsonPropertyName("limit_reached")]
+    public bool LimitReached { get; init; }
+
     /// <summary>C# part only: whether the decompiled source index is complete. Absent when C# was not searched.</summary>
     [JsonPropertyName("source_indexed")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

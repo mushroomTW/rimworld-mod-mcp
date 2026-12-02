@@ -253,13 +253,18 @@ namespace RimWorldModMcp.Bridge
         // 執行緒池飢餓與暫時埠（TIME_WAIT）耗盡，訊息順序也沒有保證。
         private static readonly object gate = new object();
         private static readonly Queue<string> queue = new Queue<string>();
+        private static string? latestGameState;
         private const int MaxQueuedLines = 500;
+        private const int MaxFirstLineChars = 2000;
         private const int MaxTextChars = 16000;
+        private const int ConnectTimeoutMs = 2000;
+        private const int SendTimeoutMs = 3000;
         private static Thread? worker;
-        private static volatile bool running = true;
 
         private static TcpClient? client;
         private static StreamWriter? writer;
+        private static long nextConnectAllowedMs;
+        private static int backoffMs = 500;
 
         internal static long UptimeMilliseconds => startedAt.ElapsedMilliseconds;
 
@@ -274,7 +279,9 @@ namespace RimWorldModMcp.Bridge
         {
             if (string.IsNullOrWhiteSpace(token)) return;
 
-            // 上限保護：daemon 端也會截，但先在來源截掉能省掉整包網路傳輸。
+            // 上限保護：daemon 端也會截，但先在來源截掉能省掉整包網路傳輸並防止 ThreadStatic 緩衝區膨脹。
+            if (firstLine == null) firstLine = string.Empty;
+            if (firstLine.Length > MaxFirstLineChars) firstLine = firstLine.Substring(0, MaxFirstLineChars);
             if (text == null) text = string.Empty;
             if (text.Length > MaxTextChars) text = text.Substring(0, MaxTextChars);
 
@@ -285,7 +292,15 @@ namespace RimWorldModMcp.Bridge
         internal static void SendGameState(GameStateSnapshot state)
         {
             if (string.IsNullOrWhiteSpace(token)) return;
-            Enqueue(GameStatePayload.BuildLine(token, state));
+            var line = GameStatePayload.BuildLine(token, state);
+
+            lock (gate)
+            {
+                // game_state 獨立佔一個最新槽位，避免錯誤風暴填滿佇列時被擠掉。
+                latestGameState = line;
+                EnsureWorkerLocked();
+                System.Threading.Monitor.Pulse(gate);
+            }
         }
 
         private static void Enqueue(string line)
@@ -297,32 +312,57 @@ namespace RimWorldModMcp.Bridge
                 if (queue.Count >= MaxQueuedLines) return;
 
                 queue.Enqueue(line);
-
-                if (worker == null)
-                {
-                    worker = new Thread(Pump) { IsBackground = true, Name = "RimWorldModMcp.Bridge" };
-                    worker.Start();
-                }
-
+                EnsureWorkerLocked();
                 System.Threading.Monitor.Pulse(gate);
+            }
+        }
+
+        private static void EnsureWorkerLocked()
+        {
+            if (worker == null)
+            {
+                worker = new Thread(Pump) { IsBackground = true, Name = "RimWorldModMcp.Bridge" };
+                worker.Start();
             }
         }
 
         private static void Pump()
         {
-            while (running)
+            while (true)
             {
                 string line;
 
                 lock (gate)
                 {
-                    while (running && queue.Count == 0) System.Threading.Monitor.Wait(gate);
-                    if (!running) break;
-                    line = queue.Dequeue();
+                    while (latestGameState == null && queue.Count == 0) System.Threading.Monitor.Wait(gate);
+
+                    if (latestGameState != null)
+                    {
+                        line = latestGameState;
+                        latestGameState = null;
+                    }
+                    else
+                    {
+                        line = queue.Dequeue();
+                    }
                 }
 
-                // 第一次失敗可能只是連線被 daemon 的閒置逾時關掉了，重連一次。
-                if (!TryWrite(line)) TryWrite(line);
+                // 連線失敗時退避一段時間，避免 daemon 離線時對每筆訊息重複阻塞或空轉建 socket。
+                var now = startedAt.ElapsedMilliseconds;
+                if (writer == null && now < nextConnectAllowedMs) continue;
+
+                // 第一次失敗可能只是既有長連線被 daemon 閒置逾時關掉：只在原本已連線時立刻重連一次。
+                var hadConnection = writer != null;
+                if (!TryWrite(line) && (!hadConnection || !TryWrite(line)))
+                {
+                    nextConnectAllowedMs = startedAt.ElapsedMilliseconds + backoffMs;
+                    backoffMs = Math.Min(backoffMs * 2, 5000);
+                }
+                else
+                {
+                    backoffMs = 500;
+                    nextConnectAllowedMs = 0;
+                }
             }
         }
 
@@ -332,8 +372,16 @@ namespace RimWorldModMcp.Bridge
             {
                 if (writer == null)
                 {
-                    client = new TcpClient();
-                    client.Connect("127.0.0.1", port);
+                    var nextClient = new TcpClient { SendTimeout = SendTimeoutMs };
+                    var connect = nextClient.ConnectAsync("127.0.0.1", port);
+
+                    if (!connect.Wait(ConnectTimeoutMs))
+                    {
+                        try { nextClient.Close(); } catch { /* 忽略關閉逾時連線的例外。 */ }
+                        return false;
+                    }
+
+                    client = nextClient;
                     writer = new StreamWriter(client.GetStream(), new UTF8Encoding(false)) { AutoFlush = true };
                 }
 

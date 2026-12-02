@@ -309,4 +309,55 @@ public sealed class TestEnvironmentPreparerTests
             }
         }
     }
+
+    [TestCase("author/../../escape")]
+    [TestCase(@"author\..\escape")]
+    [TestCase("..")]
+    public void PrepareRejectsPackageIdPathTraversal(string maliciousPackageId)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "rwmm-prep-sec-" + Guid.NewGuid().ToString("n")[..12]);
+
+        try
+        {
+            var modsDir = Path.Combine(root, "Game", "Mods");
+            var modPath = Path.Combine(root, "Workspace", "MyMod");
+            Directory.CreateDirectory(modsDir);
+            Directory.CreateDirectory(modPath);
+
+            var store = new RimWorldModMcp.Core.Paths.StoreDirectories(
+                Path.Combine(root, "data"), Path.Combine(root, "cache"));
+            var preparer = new TestEnvironmentPreparer(
+                store,
+                new BridgeBuilder(store, new RimWorldModMcp.Core.Paths.RimWorldLocator()));
+            var paths = new RimWorldModMcp.Core.Paths.RimWorldPaths(
+                InstallRoot: Path.Combine(root, "Game"),
+                Executable: null,
+                ManagedDir: null,
+                DataDir: null,
+                ModsDir: modsDir,
+                WorkshopDir: null,
+                PlayerLog: null,
+                ModsConfig: null,
+                PrefsXml: null);
+
+            Assert.Throws<ArgumentException>(() => preparer.Prepare(
+                "1700000000-0123abcd",
+                modPath,
+                maliciousPackageId,
+                paths,
+                ["ludeon.rimworld"],
+                "tok",
+                Path.Combine(root, "data", "token"),
+                new SeedConfigFiles([], []),
+                [],
+                mute: true));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
 }

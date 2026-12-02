@@ -35,9 +35,8 @@ internal static class DefDataScan
                 try
                 {
                     // 用檔案串流讓 XML 宣告決定編碼——RimWorld 的 Def 檔有些帶 BOM、
-                    // 有些是 UTF-16。SetLineInfo 供引用候選記錄行號。
-                    using var stream = File.OpenRead(file.AbsolutePath);
-                    document = XDocument.Load(stream, LoadOptions.SetLineInfo);
+                    // 有些是 UTF-16。SetLineInfo 供引用候選記錄行號；禁止 DTD 避免實體展開。
+                    document = RimWorldModMcp.Core.Platform.SafeXml.Load(file.AbsolutePath, LoadOptions.SetLineInfo);
                 }
                 catch (Exception e) when (e is IOException or XmlException or UnauthorizedAccessException)
                 {
@@ -75,8 +74,17 @@ internal static class DefDataScan
         }
 
         // 抽象 Def 沒有 defName，改用 Name 屬性當繼承錨點。
-        var inheritName = node.Attribute("Name")?.Value;
-        var parentName = node.Attribute("ParentName")?.Value;
+        var inheritName = node.Attribute("Name")?.Value.Trim();
+        if (string.IsNullOrEmpty(inheritName))
+        {
+            inheritName = null;
+        }
+
+        var parentName = node.Attribute("ParentName")?.Value.Trim();
+        if (string.IsNullOrEmpty(parentName))
+        {
+            parentName = null;
+        }
 
         var abstractValue = node.Attribute("Abstract")?.Value ?? "false";
         var isAbstract = string.Equals(abstractValue, "true", StringComparison.OrdinalIgnoreCase);

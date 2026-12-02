@@ -35,7 +35,23 @@ public static class LoadOrderResolver
 
     public static LoadOrder Resolve(IReadOnlyList<ModInfo> selected, IReadOnlyList<ModInfo> available)
     {
-        var index = available.ToDictionary(m => m.PackageId, StringComparer.Ordinal);
+        // 同一個 packageId 可能同時出現在本機 Mods 與 Workshop：優先保留本機版，並以 selected 覆蓋。
+        var index = new Dictionary<string, ModInfo>(StringComparer.Ordinal);
+
+        foreach (var mod in available)
+        {
+            if (!index.TryGetValue(mod.PackageId, out var existing)
+                || (existing.Source != "local" && mod.Source == "local"))
+            {
+                index[mod.PackageId] = mod;
+            }
+        }
+
+        foreach (var mod in selected)
+        {
+            index.TryAdd(mod.PackageId, mod);
+        }
+
         var wanted = new HashSet<string>(selected.Select(m => m.PackageId), StringComparer.Ordinal);
 
         var missing = new List<string>();
@@ -257,7 +273,7 @@ public static class LoadOrderResolver
 
             foreach (var dependency in mod.Dependencies.Where(wanted.Contains))
             {
-                if (MustFollowByExplicitRules(dependency, id, wanted, index, afterEdgesFromBefore))
+                if (ConflictsWithExplicitRules(dependency, id, wanted, index, afterEdgesFromBefore))
                 {
                     droppedDependencyOrder.Add($"{id} -> {dependency}");
                 }
@@ -273,48 +289,68 @@ public static class LoadOrderResolver
         return edges;
     }
 
-    /// <summary>沿明確的排序規則，<paramref name="mod"/> 是否（直接或間接）必須排在 <paramref name="other"/> 之前。</summary>
-    private static bool MustFollowByExplicitRules(
-        string mod,
-        string other,
+    /// <summary>
+    /// 檢查從 <paramref name="start"/> 出發，沿明確規則與相依邊是否能走到 <paramref name="target"/>，
+    /// 且路徑上至少經過一條明確規則（loadAfter / forceLoadAfter / loadBefore）。
+    /// 純相依循環（完全不含明確規則）回傳 false，交由拓樸走訪拋出錯誤。
+    /// </summary>
+    private static bool ConflictsWithExplicitRules(
+        string start,
+        string target,
         HashSet<string> wanted,
         Dictionary<string, ModInfo> index,
         Dictionary<string, List<string>> afterEdgesFromBefore)
     {
-        var seen = new HashSet<string>(StringComparer.Ordinal) { mod };
-        var stack = new Stack<string>();
-        stack.Push(mod);
+        var visited = new HashSet<(string Node, bool UsedExplicit)>();
+        var queue = new Queue<(string Node, bool UsedExplicit)>();
+        visited.Add((start, false));
+        queue.Enqueue((start, false));
 
-        while (stack.Count > 0)
+        while (queue.Count > 0)
         {
-            var current = stack.Pop();
+            var (current, usedExplicit) = queue.Dequeue();
 
-            if (!index.TryGetValue(current, out var info))
+            if (!index.TryGetValue(current, out var mod))
             {
                 continue;
             }
 
-            var predecessors = info.LoadAfter
-                .Concat(info.ForceLoadAfter)
-                .Concat(afterEdgesFromBefore.GetValueOrDefault(current) ?? [])
-                .Where(wanted.Contains);
-
-            foreach (var predecessor in predecessors)
+            foreach (var next in ExplicitAfter(mod, afterEdgesFromBefore).Where(wanted.Contains))
             {
-                if (predecessor == other)
+                if (next == target)
                 {
                     return true;
                 }
 
-                if (seen.Add(predecessor))
+                if (visited.Add((next, true)))
                 {
-                    stack.Push(predecessor);
+                    queue.Enqueue((next, true));
+                }
+            }
+
+            foreach (var next in mod.Dependencies.Where(wanted.Contains))
+            {
+                if (next == target && usedExplicit)
+                {
+                    return true;
+                }
+
+                if (visited.Add((next, usedExplicit)))
+                {
+                    queue.Enqueue((next, usedExplicit));
                 }
             }
         }
 
         return false;
     }
+
+    private static IEnumerable<string> ExplicitAfter(
+        ModInfo mod,
+        Dictionary<string, List<string>> afterEdgesFromBefore)
+        => mod.LoadAfter
+            .Concat(mod.ForceLoadAfter)
+            .Concat(afterEdgesFromBefore.GetValueOrDefault(mod.PackageId) ?? []);
 
     /// <summary>
     /// 沿排序用的同一組邊（保留下來的硬相依、loadAfter、forceLoadAfter、別人對它的 loadBefore）

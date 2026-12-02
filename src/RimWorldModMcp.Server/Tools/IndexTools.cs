@@ -49,8 +49,9 @@ public sealed class IndexTools(
 
     [McpServerTool(Name = "rimworld_status", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description("Call first: RimWorld install and index status. If unsupported is set, tell user this server supports RimWorld 1.7 only and ask to update; if detected=false, ask to set RIMWORLD_MOD_MCP_GAME_PATH; if index.busy=true, retry shortly. Stale/corrupt indexes auto-rebuild on next query.")]
-    public RimWorldStatusResult RimWorldStatus() => ToolGuard.Run(() =>
+    public RimWorldStatusResult RimWorldStatus(CancellationToken cancellationToken = default) => ToolGuard.Run(() =>
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var paths = locator.Detect();
         var status = builder.Status();
 
@@ -91,8 +92,10 @@ public sealed class IndexTools(
         [Description("Max results (1-200).")]
         int limit = 25,
         [Description("Include truncated XML.")]
-        bool include_xml = false) => Query(() =>
+        bool include_xml = false,
+        CancellationToken cancellationToken = default) => Query(() =>
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var connection = database.Open();
         var hits = DefRepository.Search(connection, query, def_type, limit, include_xml);
         var effectiveLimit = Math.Clamp(limit, 1, 200);
@@ -113,8 +116,10 @@ public sealed class IndexTools(
         [Description("Def type filter.")]
         string? def_type = null,
         [Description("Max XML bytes (1024-262144).")]
-        int max_bytes = 65536) => Query(() =>
+        int max_bytes = 65536,
+        CancellationToken cancellationToken = default) => Query(() =>
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var connection = database.Open();
         var hits = DefRepository.Read(connection, def_name, def_type, max_bytes);
 
@@ -137,8 +142,12 @@ public sealed class IndexTools(
         [Description("Max results (1-100).")]
         int limit = 10,
         [Description("Assembly key substring (e.g. Assembly-CSharp, mod:<pkg>, 1.7/).")]
-        string? assembly = null) => Query(() =>
+        string? assembly = null,
+        CancellationToken cancellationToken = default) => Query(() =>
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+
         using var connection = database.Open();
         var assemblyLike = AssemblyLike(assembly);
         var hits = SymbolRepository.Read(connection, name, limit, assemblyLike);
@@ -165,15 +174,27 @@ public sealed class IndexTools(
         return new ReadSymbolResult { Results = results, Count = results.Count, PartialCount = partialCount };
     });
 
+    /// <summary>單次 read_symbol(include_body=true) 所有命中的總反編譯位元組上限，避免 limit=100 × 256KB 產出 25 MB 回應。</summary>
+    private const int MaxTotalBodyBytes = 512 * 1024;
+
     private List<SymbolSummary> AttachBodies(List<SymbolHit> hits, string? managed, int maxBytes)
     {
         var results = new List<SymbolSummary>(hits.Count);
+        var perHitLimit = Math.Clamp(maxBytes, 256, 262144);
+        var totalBodyBytes = 0;
 
         foreach (var hit in hits)
         {
             string? body = null;
             bool? truncated = null;
             string? note = null;
+
+            if (totalBodyBytes >= MaxTotalBodyBytes)
+            {
+                note = "Response body budget reached; narrow the query or read remaining symbols individually.";
+                results.Add(ToSummary(hit) with { BodyNote = note });
+                continue;
+            }
 
             // 優先用索引裡記錄的實際組件路徑——Mod 組件的 assembly 欄位是
             // mod:pkg:<DLL 相對路徑> 形式的索引鍵，拼 Managed\<key>.dll 出來的
@@ -202,8 +223,10 @@ public sealed class IndexTools(
                 }
                 else
                 {
-                    body = Utf8Text.Truncate(source, Math.Clamp(maxBytes, 256, 262144), out var wasTruncated);
+                    var remaining = Math.Max(256, MaxTotalBodyBytes - totalBodyBytes);
+                    body = Utf8Text.Truncate(source, Math.Min(perHitLimit, remaining), out var wasTruncated);
                     truncated = wasTruncated;
+                    totalBodyBytes += System.Text.Encoding.UTF8.GetByteCount(body);
                 }
             }
 
@@ -242,7 +265,10 @@ public sealed class IndexTools(
 
         name = name[(name.LastIndexOf('.') + 1)..];
 
-        if (name.Length == 0 || name.StartsWith("op_", StringComparison.Ordinal) || (hit.Kind == "Property" && name == "Item"))
+        if (name.Length == 0
+            || name.StartsWith("op_", StringComparison.Ordinal)
+            || (hit.Kind == "Property" && name == "Item")
+            || (hit.Kind == "Method" && name == "Finalize"))
         {
             return true;
         }
@@ -260,8 +286,10 @@ public sealed class IndexTools(
         [Description("Assembly key substring (e.g. mod:<pkg>, 1.7/).")]
         string? assembly = null,
         [Description("Max results (1-500).")]
-        int limit = 100) => Query(() =>
+        int limit = 100,
+        CancellationToken cancellationToken = default) => Query(() =>
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string? kindName = null;
 
             // 要在 ToolGuard 之內：拋在外面的 ArgumentException 到呼叫端只剩「An error occurred」。
@@ -313,8 +341,10 @@ public sealed class IndexTools(
         [Description("1-based start line.")]
         int start_line = 1,
         [Description("Max bytes (1024-262144).")]
-        int max_bytes = 16384) => Query(() =>
+        int max_bytes = 16384,
+        CancellationToken cancellationToken = default) => Query(() =>
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var connection = database.Open();
         var text = SourceFileRepository.Read(connection, assembly, file)
             ?? throw new FileNotFoundException($"File not in the index: {assembly} / {file}");
@@ -350,8 +380,11 @@ public sealed class IndexTools(
         [Description("Mod only: assembly key substring (e.g. 1.7/).")]
         string? assembly = null,
         [Description("Max results (1-800).")]
-        int limit = 50) => Query(() =>
+        int limit = 50,
+        CancellationToken cancellationToken = default) => Query(() =>
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pattern);
+
         var effectiveLimit = Math.Clamp(limit, 1, 800);
         var modSearch = !string.IsNullOrWhiteSpace(package_id);
 
@@ -387,7 +420,7 @@ public sealed class IndexTools(
         }
 
         using var connection = database.Open();
-        var search = SourceQueryService.Search(connection, pattern, file_pattern, limit);
+        var search = SourceQueryService.Search(connection, pattern, file_pattern, limit, cancellationToken: cancellationToken);
         var progress = sourceIndexer.Progress;
         var (sharedAssembly, files) = GroupByFile(search.Hits);
 
@@ -432,33 +465,49 @@ public sealed class IndexTools(
         [Description("Filter: def_xml or csharp.")]
         string? source_kind = null,
         [Description("Max results per kind (1-500).")]
-        int limit = 100) => Query(() =>
+        int limit = 100,
+        CancellationToken cancellationToken = default) => Query(() =>
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(def_name);
+
         var kind = ToolGuard.OneOf(source_kind, nameof(source_kind), "def_xml", "csharp");
         var effectiveLimit = Math.Clamp(limit, 1, 500);
         var mod = string.IsNullOrWhiteSpace(package_id) ? null : catalog.Find(package_id);
         var usages = new List<(string FilePath, string SourceKind, string? Assembly, DefUsageHit Hit)>();
+        var limitReached = false;
 
         if (mod is null)
         {
             // 遊戲本體：索引裡的 XML 交叉引用與 DefOf 欄位宣告（存成 game_source）。
             using var connection = database.Open();
-            var stored = kind switch
-            {
-                "def_xml" => DefReferenceRepository.Find(connection, def_name, "def_xml", effectiveLimit),
-                "csharp" => DefReferenceRepository.Find(connection, def_name, "game_source", effectiveLimit),
-                _ => DefReferenceRepository.Find(connection, def_name, null, effectiveLimit),
-            };
 
-            usages.AddRange(stored.Select(u => (
-                u.FilePath,
-                u.SourceKind == "def_xml" ? "def_xml" : "csharp",
-                (string?)null,
-                new DefUsageHit { Line = u.Line, Context = u.Context, Confidence = u.Confidence == "exact" ? null : u.Confidence })));
+            if (kind is null or "def_xml")
+            {
+                var xmlStored = DefReferenceRepository.Find(connection, def_name, "def_xml", effectiveLimit);
+                limitReached |= xmlStored.Count >= effectiveLimit;
+                usages.AddRange(xmlStored.Select(u => (
+                    u.FilePath,
+                    "def_xml",
+                    (string?)null,
+                    new DefUsageHit { Line = u.Line, Context = u.Context, Confidence = u.Confidence == "exact" ? null : u.Confidence })));
+            }
+
+            if (kind is null or "csharp")
+            {
+                var csStored = DefReferenceRepository.Find(connection, def_name, "game_source", effectiveLimit);
+                limitReached |= csStored.Count >= effectiveLimit;
+                usages.AddRange(csStored.Select(u => (
+                    u.FilePath,
+                    "csharp",
+                    (string?)null,
+                    new DefUsageHit { Line = u.Line, Context = u.Context, Confidence = u.Confidence == "exact" ? null : u.Confidence })));
+            }
         }
         else if (kind is null or "def_xml")
         {
-            usages.AddRange(DefReferenceAnalyzer.FindInModXml(mod.Path, def_name, effectiveLimit).Select(c => (
+            var modXml = DefReferenceAnalyzer.FindInModXml(mod.Path, def_name, effectiveLimit);
+            limitReached |= modXml.Count >= effectiveLimit;
+            usages.AddRange(modXml.Select(c => (
                 c.FilePath,
                 "def_xml",
                 (string?)null,
@@ -481,7 +530,7 @@ public sealed class IndexTools(
             else
             {
                 using var connection = database.Open();
-                var search = SourceQueryService.Search(connection, pattern, null, effectiveLimit);
+                var search = SourceQueryService.Search(connection, pattern, null, effectiveLimit, cancellationToken: cancellationToken);
                 var progress = sourceIndexer.Progress;
                 hits = search.Hits;
                 code = new CodeSearchStatus(
@@ -490,6 +539,8 @@ public sealed class IndexTools(
                     progress.Error,
                     search.IncompleteReason);
             }
+
+            limitReached |= hits.Count >= effectiveLimit;
 
             // 原始碼搜尋不分大小寫；C# 的 DefOf 欄位名區分大小寫，這裡再精確比對一次。
             // 被截斷的長行看不到完整內容，比對不了，就保留 regex 的命中。
@@ -511,6 +562,7 @@ public sealed class IndexTools(
                 Hits = [.. g.Select(u => u.Hit)],
             })],
             Count = usages.Count,
+            LimitReached = limitReached,
             SourceIndexed = code?.SourceIndexed,
             Indexing = code?.Indexing,
             IndexError = code?.Error,

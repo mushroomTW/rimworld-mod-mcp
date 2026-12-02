@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace RimWorldModMcp.Core.Paths;
 
 /// <summary>讀取 RimWorld 安裝目錄下 Version.txt 的版本號，並提供偵測失敗時的退路版本。</summary>
@@ -5,6 +7,8 @@ public static class GameVersion
 {
     /// <summary>偵測不到遊戲版本時（TestEnvironmentPreparer 的 ModsConfig.xml）的退路版本。</summary>
     public const string Fallback = "1.7";
+
+    private static readonly char[] Whitespace = [' ', '\t', '\r', '\n'];
 
     /// <summary>
     /// 回傳 major.minor（例如 1.7）。檔案不存在或格式不符時回 null。
@@ -20,7 +24,7 @@ public static class GameVersion
             return null;
         }
 
-        var parts = full.Split(' ', 2)[0].Split('.');
+        var parts = full.Split(Whitespace, 2, StringSplitOptions.RemoveEmptyEntries)[0].Split('.');
 
         return $"{parts[0]}.{parts[1]}";
     }
@@ -49,9 +53,16 @@ public static class GameVersion
 
         text = text.Trim();
 
-        var parts = text.Split(' ', 2)[0].Split('.');
+        if (text.Length == 0)
+        {
+            return null;
+        }
 
-        return parts.Length >= 2 && int.TryParse(parts[0], out _) && int.TryParse(parts[1], out _)
+        var parts = text.Split(Whitespace, 2, StringSplitOptions.RemoveEmptyEntries)[0].Split('.');
+
+        return parts.Length >= 2
+            && int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out _)
+            && int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out _)
             ? text
             : null;
     }

@@ -56,67 +56,107 @@ public static class SourceFileRepository
     }
 
     public static void Insert(SqliteConnection connection, string assembly, string path, string text)
+        => InsertBatch(connection, assembly, [(path, text)]);
+
+    /// <summary>
+    /// 批次插入或更新同一組件的原始碼列，重用預編譯指令以減少 N+1 物件配置。
+    /// FTS5 虛擬表不支援 UPSERT，更新既有列時先以 'delete' 移除舊索引項再寫入新值。
+    /// </summary>
+    public static void InsertBatch(
+        SqliteConnection connection,
+        string assembly,
+        IReadOnlyList<(string Path, string Text)> items)
     {
-        // FTS5 虛擬表不支援 UPSERT——`ON CONFLICT` 會直接拋
-        // 「UPSERT not implemented for virtual table」。而且 external content 表
-        // 對同一個 rowid 重複插入不會取代，而是留下舊內容的幽靈索引項
-        // （integrity-check 也抓不到）。所以更新既有列時必須先用 'delete'
-        // 指令、帶著「舊值」把舊索引項移掉，再插入新值。
-        long id;
-        string? previousText = null;
-
-        using (var find = connection.CreateCommand())
+        if (items.Count == 0)
         {
-            find.CommandText = "SELECT id, text FROM source_file WHERE assembly = $assembly AND path = $path;";
-            find.Parameters.AddWithValue(AssemblyParam, assembly);
-            find.Parameters.AddWithValue(PathParam, path);
-
-            using var reader = find.ExecuteReader();
-            id = reader.Read() ? reader.GetInt64(0) : -1;
-
-            if (id >= 0)
-            {
-                previousText = reader.GetString(1);
-            }
+            return;
         }
 
-        if (id >= 0)
-        {
-            using var removeFts = connection.CreateCommand();
-            removeFts.CommandText = """
-                INSERT INTO source_fts (source_fts, rowid, path, text) VALUES ('delete', $rowid, $path, $text);
-                """;
-            removeFts.Parameters.AddWithValue("$rowid", id);
-            removeFts.Parameters.AddWithValue(PathParam, path);
-            removeFts.Parameters.AddWithValue(TextParam, previousText!);
-            removeFts.ExecuteNonQuery();
+        using var find = connection.CreateCommand();
+        find.CommandText = "SELECT id, text FROM source_file WHERE assembly = $assembly AND path = $path;";
+        var findAssembly = find.CreateParameter(AssemblyParam);
+        var findPath = find.CreateParameter(PathParam);
+        findAssembly.Value = assembly;
 
-            using var update = connection.CreateCommand();
-            update.CommandText = "UPDATE source_file SET text = $text WHERE id = $id;";
-            update.Parameters.AddWithValue(TextParam, text);
-            update.Parameters.AddWithValue("$id", id);
-            update.ExecuteNonQuery();
-        }
-        else
-        {
-            using var insert = connection.CreateCommand();
-            insert.CommandText = """
-                INSERT INTO source_file (assembly, path, text) VALUES ($assembly, $path, $text)
-                RETURNING id;
-                """;
-            insert.Parameters.AddWithValue(AssemblyParam, assembly);
-            insert.Parameters.AddWithValue(PathParam, path);
-            insert.Parameters.AddWithValue(TextParam, text);
+        using var removeFts = connection.CreateCommand();
+        removeFts.CommandText = "INSERT INTO source_fts (source_fts, rowid, path, text) VALUES ('delete', $rowid, $path, $text);";
+        var removeRowId = removeFts.CreateParameter("$rowid");
+        var removePath = removeFts.CreateParameter(PathParam);
+        var removeText = removeFts.CreateParameter(TextParam);
 
-            id = (long)insert.ExecuteScalar()!;
-        }
+        using var update = connection.CreateCommand();
+        update.CommandText = "UPDATE source_file SET text = $text WHERE id = $id;";
+        var updateText = update.CreateParameter(TextParam);
+        var updateId = update.CreateParameter("$id");
+
+        using var insert = connection.CreateCommand();
+        insert.CommandText = """
+            INSERT INTO source_file (assembly, path, text) VALUES ($assembly, $path, $text)
+            RETURNING id;
+            """;
+        var insertAssembly = insert.CreateParameter(AssemblyParam);
+        var insertPath = insert.CreateParameter(PathParam);
+        var insertText = insert.CreateParameter(TextParam);
+        insertAssembly.Value = assembly;
 
         using var fts = connection.CreateCommand();
         fts.CommandText = "INSERT INTO source_fts (rowid, path, text) VALUES ($rowid, $path, $text);";
-        fts.Parameters.AddWithValue("$rowid", id);
-        fts.Parameters.AddWithValue(PathParam, path);
-        fts.Parameters.AddWithValue(TextParam, text);
-        fts.ExecuteNonQuery();
+        var ftsRowId = fts.CreateParameter("$rowid");
+        var ftsPath = fts.CreateParameter(PathParam);
+        var ftsText = fts.CreateParameter(TextParam);
+
+        foreach (var (path, text) in items)
+        {
+            long id;
+            string? previousText = null;
+
+            findPath.Value = path;
+            using (var reader = find.ExecuteReader())
+            {
+                id = reader.Read() ? reader.GetInt64(0) : -1;
+
+                if (id >= 0)
+                {
+                    previousText = reader.GetString(1);
+                }
+            }
+
+            if (id >= 0)
+            {
+                removeRowId.Value = id;
+                removePath.Value = path;
+                removeText.Value = previousText!;
+                removeFts.ExecuteNonQuery();
+
+                updateText.Value = text;
+                updateId.Value = id;
+                update.ExecuteNonQuery();
+            }
+            else
+            {
+                insertPath.Value = path;
+                insertText.Value = text;
+                id = (long)insert.ExecuteScalar()!;
+            }
+
+            ftsRowId.Value = id;
+            ftsPath.Value = path;
+            ftsText.Value = text;
+            fts.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>依精確組件鍵刪除原始碼列並同步移除 FTS（走 UNIQUE(assembly, path) 索引）。</summary>
+    public static void DeleteAssembly(SqliteConnection connection, string assembly)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            INSERT INTO source_fts (source_fts, rowid, path, text)
+            SELECT 'delete', id, path, text FROM source_file WHERE assembly = $assembly;
+            DELETE FROM source_file WHERE assembly = $assembly;
+            """;
+        command.Parameters.AddWithValue(AssemblyParam, assembly);
+        command.ExecuteNonQuery();
     }
 
     /// <summary>

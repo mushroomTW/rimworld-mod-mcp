@@ -57,8 +57,7 @@ public static class AboutXml
 
         try
         {
-            using var stream = File.OpenRead(aboutPath);
-            document = XDocument.Load(stream);
+            document = Platform.SafeXml.Load(aboutPath);
         }
         catch (Exception e) when (e is IOException or XmlException or UnauthorizedAccessException)
         {
@@ -142,10 +141,10 @@ public static class AboutXml
 
         foreach (var item in container.Elements("li"))
         {
-            var value = item.Element("packageId")?.Value ?? item.Value;
-            value = value.Trim().ToLowerInvariant();
+            var raw = item.HasElements ? item.Element("packageId")?.Value : item.Value;
+            var value = raw?.Trim().ToLowerInvariant();
 
-            if (value.Length > 0)
+            if (!string.IsNullOrEmpty(value))
             {
                 ids.Add(value);
             }

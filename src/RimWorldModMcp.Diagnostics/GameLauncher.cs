@@ -177,12 +177,14 @@ public sealed class GameLauncher(RimWorldLocator locator, IProcessHost processes
     }
 
     /// <summary>等待行程真正退出。Kill 是非同步的，立刻去刪檔案會撞上檔案佔用。</summary>
-    public void WaitForExit(int processId, TimeSpan timeout)
+    public void WaitForExit(int processId, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
-        var deadline = DateTime.UtcNow + timeout;
+        var elapsed = Stopwatch.StartNew();
 
-        while (DateTime.UtcNow < deadline)
+        while (elapsed.Elapsed < timeout)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (!processes.IsAlive(processId))
             {
                 // 行程樹完全放掉檔案控制代碼還需要一點時間。

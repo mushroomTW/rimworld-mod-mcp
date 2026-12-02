@@ -20,7 +20,7 @@ public sealed class IndexDatabase(StoreDirectories store)
     /// </summary>
     private const int BusyTimeoutSeconds = 5;
 
-    private bool _initialised;
+    private volatile bool _initialised;
     private readonly Lock _gate = new();
 
     public string DatabasePath => store.IndexDatabaseFile;
@@ -89,19 +89,63 @@ public sealed class IndexDatabase(StoreDirectories store)
     /// </summary>
     public Health Check()
     {
+        // 純偵測：若資料庫尚未建立，視作尚無檔案（不觸發無鎖建庫或重設）。
+        if (!File.Exists(DatabasePath))
+        {
+            return Health.Ok;
+        }
+
         try
         {
-            using var connection = Open();
-
-            return Classify(connection) switch
+            // 第一步以純唯讀連線偵測結構與損毀，絕不觸發 EnsureInitialised()、不修改檔頭或 journal_mode。
+            using (var roConnection = new SqliteConnection(new SqliteConnectionStringBuilder
             {
-                Usability.Ok => Health.Ok,
-                Usability.Unusable => Health.Unusable,
+                DataSource = DatabasePath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+                DefaultTimeout = 1,
+            }.ToString()))
+            {
+                roConnection.Open();
+                TryExecute(roConnection, "PRAGMA busy_timeout=1000;");
 
-                // 問不到（忙碌、IO、權限）：回報「稍後再問」而不是「壞掉」。
-                // 後者會讓 rimworld_status 在重建進行中叫人再重建一次。
-                _ => Health.Busy,
-            };
+                var usability = Classify(roConnection);
+
+                if (usability == Usability.Unusable)
+                {
+                    return Health.Unusable;
+                }
+
+                if (usability != Usability.Ok)
+                {
+                    return Health.Busy;
+                }
+            }
+
+            // 第二步純鎖探測（不呼叫 ApplyConnectionPragmas / EnsureJournalMode，不寫入任何位元組）：
+            // SQLite 在 DELETE 模式下允許唯讀連線通過 RESERVED 寫鎖，需以 BEGIN IMMEDIATE + ROLLBACK
+            // 確認目前沒有其他行程正持有寫鎖，否則回報 Busy 讓呼叫端稍後重試。
+            using var probeConnection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = DatabasePath,
+                Mode = SqliteOpenMode.ReadWrite,
+                Pooling = false,
+                DefaultTimeout = 1,
+            }.ToString());
+
+            probeConnection.Open();
+            TryExecute(probeConnection, "PRAGMA busy_timeout=1000;");
+
+            using (var probe = probeConnection.BeginTransaction(deferred: false))
+            {
+                probe.Rollback();
+            }
+
+            return Health.Ok;
+        }
+        catch (SqliteException e) when (SqliteCorruption.IsCorrupt(e))
+        {
+            return Health.Unusable;
         }
         catch (SqliteException e) when (SqliteCorruption.IsTransientBusy(e))
         {
@@ -163,12 +207,15 @@ public sealed class IndexDatabase(StoreDirectories store)
                 switch (Classify(connection))
                 {
                     case Usability.Ok:
-                        using (var tx = connection.BeginTransaction())
+                        // 已經是現行版本時不再開寫入交易，避免純讀行程與他行程重建衝突而吃 SQLITE_BUSY。
+                        if (ReadUserVersion(connection) != IndexSchema.Version)
                         {
+                            using var tx = connection.BeginTransaction();
                             IndexSchema.Apply(connection);
                             WriteUserVersion(connection, IndexSchema.Version);
                             tx.Commit();
                         }
+
                         _initialised = true;
                         return;
 
@@ -261,7 +308,7 @@ public sealed class IndexDatabase(StoreDirectories store)
 
     private void DeleteDatabaseFiles()
     {
-        foreach (var suffix in (ReadOnlySpan<string>)["", "-wal", "-shm"])
+        foreach (var suffix in (ReadOnlySpan<string>)["", "-wal", "-shm", "-journal"])
         {
             var path = DatabasePath + suffix;
             if (File.Exists(path))
@@ -302,7 +349,31 @@ public sealed class IndexDatabase(StoreDirectories store)
     /// </summary>
     private static void EnsureJournalMode(SqliteConnection connection)
     {
-        if (!TryExecute(connection, "PRAGMA journal_mode=WAL;"))
+        try
+        {
+            using var query = connection.CreateCommand();
+            query.CommandText = "PRAGMA journal_mode;";
+            if (string.Equals(query.ExecuteScalar() as string, "wal", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+        catch (SqliteException)
+        {
+            // 無法讀取現行模式時交由下方嘗試切換處理。
+        }
+
+        try
+        {
+            using var wal = connection.CreateCommand();
+            wal.CommandText = "PRAGMA journal_mode=WAL;";
+            wal.ExecuteNonQuery();
+        }
+        catch (SqliteException e) when (SqliteCorruption.IsTransientBusy(e))
+        {
+            // 另一行程持有寫鎖導致逾時：不可降級成 DELETE 模式。
+        }
+        catch (SqliteException)
         {
             TryExecute(connection, "PRAGMA journal_mode=DELETE;");
         }

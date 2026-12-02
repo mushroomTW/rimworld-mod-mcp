@@ -60,6 +60,7 @@ public static class IndexSchema
           UNIQUE(assembly, metadata_token)
         );
 
+        CREATE INDEX IF NOT EXISTS idx_symbol_fqn ON symbol(fqn);
         CREATE INDEX IF NOT EXISTS idx_symbol_short ON symbol(short_name);
         CREATE INDEX IF NOT EXISTS idx_symbol_parent ON symbol(parent_fqn);
         -- 符號查詢走精確比對與 LIKE，不用全文索引：舊版的 symbol_fts 從未被查詢過，
@@ -93,8 +94,6 @@ public static class IndexSchema
           confidence  TEXT NOT NULL,
           PRIMARY KEY(def_name, file_path, line, source_kind)
         );
-
-        CREATE INDEX IF NOT EXISTS idx_def_reference_name ON def_reference(def_name);
 
         -- 索引建立當下的來源指紋與統計，取代舊版另外存的 meta.json。
         CREATE TABLE IF NOT EXISTS index_meta (

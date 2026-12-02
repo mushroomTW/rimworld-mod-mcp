@@ -16,12 +16,20 @@ namespace RimWorldModMcp.Indexing.Decompilation;
 /// 有 UnityStubs 沒有的型別，必須優先。
 /// </para>
 /// </summary>
-internal sealed class UnityStubsResolver(IAssemblyResolver inner, string stubsPath) : IAssemblyResolver
+internal sealed class UnityStubsResolver(IAssemblyResolver inner, string stubsPath) : IAssemblyResolver, IDisposable
 {
     internal const string StubsFileName = "UnityStubs.dll";
 
     // 同一個 Mod 常參考多個 Unity 模組，全部導向同一份映像，型別系統才不會看到重複的組件。
     private readonly Lazy<PEFile?> _stubs = new(() => Load(stubsPath));
+
+    public void Dispose()
+    {
+        if (_stubs.IsValueCreated)
+        {
+            _stubs.Value?.Dispose();
+        }
+    }
 
     /// <summary>遊戲的受控組件目錄有 UnityStubs.dll 時包一層，否則原樣回傳。</summary>
     internal static IAssemblyResolver Wrap(IAssemblyResolver resolver, string? managedDirectory)

@@ -314,6 +314,9 @@ public sealed class SourceQueryServiceTests : IDisposable
     /// </summary>
     [TestCase("(?<!Async)RenderZone")]
     [TestCase("(?<capture>RenderZone)")]
+    [TestCase("(?'capture'RenderZone)")]
+    [TestCase("(?i)RenderZone")]
+    [TestCase("(?i:RenderZone)")]
     public void LookbehindAndNamedGroupDoNotBecomeRequiredKeywords(string pattern)
     {
         SourceFileRepository.Insert(_connection, "Assembly-CSharp", "Verse/Zone.cs",
@@ -322,5 +325,17 @@ public sealed class SourceQueryServiceTests : IDisposable
         var result = SourceQueryService.Search(_connection, pattern, "Verse/Zone.cs", 10);
 
         Assert.Contains(result.Hits, hit => hit.File == "Verse/Zone.cs");
+    }
+
+    [Test]
+    public void DeeplyNestedParenthesesDoNotStackOverflow()
+    {
+        SourceFileRepository.Insert(_connection, "Assembly-CSharp", "Verse/Deep.cs", "public class Deep { }\n");
+
+        // 超過舊遞迴上限的深層括號不應造成 StackOverflowException。
+        var nested = new string('(', 500) + "Deep" + new string(')', 500);
+        var result = SourceQueryService.Search(_connection, nested, "Verse/Deep.cs", 10);
+
+        Assert.Single(result.Hits);
     }
 }

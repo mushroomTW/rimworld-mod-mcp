@@ -225,10 +225,11 @@ public static class SymbolRepository
 
         while (reader.Read())
         {
-            // 只取緊接在 prefix 後的那一段：RimTalk.AI.Clients 對 RimTalk 而言是 RimTalk.AI。
-            var rest = reader.GetString(0)[prefix.Length..];
+            // 只取緊接在 prefix 後的那一段，並保留資料庫原始大小寫：RimTalk.AI.Clients 對 RimTalk 而言是 RimTalk.AI。
+            var full = reader.GetString(0);
+            var rest = full[prefix.Length..];
             var dot = rest.IndexOf('.');
-            children.Add(prefix + (dot < 0 ? rest : rest[..dot]));
+            children.Add(dot < 0 ? full : full[..(prefix.Length + dot)]);
         }
 
         return [.. children];
@@ -331,6 +332,7 @@ public static class SymbolRepository
         {
             var boundary = i == last.Length
                 || (char.IsUpper(last[i]) && !char.IsUpper(last[i - 1]))
+                || (i + 1 < last.Length && char.IsUpper(last[i - 1]) && char.IsUpper(last[i]) && char.IsLower(last[i + 1]))
                 || !char.IsLetterOrDigit(last[i]);
 
             if (!boundary)
@@ -371,10 +373,11 @@ public static class SymbolRepository
         using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT candidate FROM (
-                -- 型別本身
+                -- 型別本身（排除方法與欄位，避免誤將成員當成合法父層）
                 SELECT fqn AS candidate, (fqn = $parent) AS exact
                 FROM symbol
                 WHERE fqn = $parent COLLATE NOCASE
+                  AND kind IN ('Class', 'Struct', 'Interface', 'Enum', 'Delegate')
                   AND ($assembly IS NULL OR assembly LIKE $assembly ESCAPE '\')
                 UNION ALL
                 -- 直接有子項的 namespace 或型別

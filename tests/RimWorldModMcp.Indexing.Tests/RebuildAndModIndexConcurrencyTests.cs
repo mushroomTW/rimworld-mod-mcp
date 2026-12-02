@@ -136,7 +136,7 @@ public sealed class RebuildAndModIndexConcurrencyTests : IDisposable
     /// 修正前會在第一次 BUSY 之後變成 <c>Error</c> 非 null 且永久不再重試。
     /// </para>
     /// </summary>
-    [Test, RequiresGame]
+    [Test]
     public async Task TransientWriteLockConflictDoesNotBecomeAPermanentError()
     {
         var modPath = EmitMod();

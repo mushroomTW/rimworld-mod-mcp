@@ -181,9 +181,3 @@ public sealed class RimWorldLocatorTests : IDisposable
         Assert.Null(new RimWorldLocator().Detect().PlayerLog);
     }
 }
-
-/// <summary>改寫行程共用環境變數（遊戲路徑、家目錄）的測試不能與其他測試平行跑。</summary>
-public sealed class ProcessEnvironmentCollection
-{
-    public const string Name = "ProcessEnvironment";
-}

@@ -8,8 +8,12 @@ on:
   # CI 用 GITHUB_TOKEN 推的標籤不會觸發其他工作流程，改由 CI 以 --ref <標籤> 手動派送。
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   publish:
+    if: startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: false
       matrix:
@@ -24,43 +28,49 @@ jobs:
             rid: osx-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '10.x'
       - run: >
-          dotnet publish src/RimWorldModMcp.Server -c Release -r ${{ matrix.rid }}
+          dotnet publish src/RimWorldModMcp.Server -c Release -r "$RID"
           --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:EnableCompressionInSingleFile=true -o publish/${{ matrix.rid }}
+          -p:EnableCompressionInSingleFile=true -o "publish/$RID"
+        env:
+          RID: ${{ matrix.rid }}
         shell: bash
       # 附件只放單一執行檔：Bridge 已內嵌在執行檔裡，run_test_cycle 需要時才解到快取目錄。
-      # 用 python：三個 runner 都有 python3，路徑與副檔名處理不必分平台寫。
+      # 上傳前在目標平台實際執行煙霧測試（含原生 SQLite 載入）。
       - run: |
-          python3 - <<'EOF'
-          import os, pathlib, shutil
-          rid = "${{ matrix.rid }}"
-          root = pathlib.Path("publish", rid)
-          suffix = ".exe" if rid.startswith("win") else ""
-          tag = os.environ["GITHUB_REF_NAME"]
-          os.makedirs("dist", exist_ok=True)
-          shutil.copy2(root / f"RimWorldModMcp.Server{suffix}", f"dist/rimworld-mod-mcp-{tag}-{rid}{suffix}")
-          EOF
+          suffix=""
+          [[ "$RID" == win* ]] && suffix=".exe"
+          mkdir -p dist
+          exe="dist/rimworld-mod-mcp-${GITHUB_REF_NAME}-${RID}${suffix}"
+          cp "publish/${RID}/RimWorldModMcp.Server${suffix}" "$exe"
+          python3 .github/scripts/smoke_test.py "$exe"
+        env:
+          RID: ${{ matrix.rid }}
         shell: bash
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ${{ matrix.rid }}
           path: dist/*
 
   release:
     needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: dist
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --draft --title "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+      - run: |
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --title "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}

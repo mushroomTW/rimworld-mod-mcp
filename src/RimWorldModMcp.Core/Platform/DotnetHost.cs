@@ -32,7 +32,61 @@ public static class DotnetHost
             return processPath;
         }
 
+        // 單一執行檔或全域 tool apphost 下 ProcessPath 不是 dotnet：顯式從 PATH（排除相對／空目錄）與標準安裝位置尋找絕對路徑，
+        // 避免 Windows CreateProcess 優先搜尋呼叫行程的目前目錄（CWD 劫持）。
+        var fileName = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+
+        foreach (var dir in CandidateDotnetDirectories())
+        {
+            var candidate = Path.Combine(dir, fileName);
+
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
         return "dotnet";
+    }
+
+    private static IEnumerable<string> CandidateDotnetDirectories()
+    {
+        var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+
+        if (!string.IsNullOrWhiteSpace(dotnetRoot) && Path.IsPathFullyQualified(dotnetRoot))
+        {
+            yield return dotnetRoot;
+        }
+
+        var pathEnv = Environment.GetEnvironmentVariable("PATH");
+
+        if (!string.IsNullOrEmpty(pathEnv))
+        {
+            foreach (var raw in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var entry = raw.Trim().Trim('"');
+
+                if (entry.Length > 0 && Path.IsPathFullyQualified(entry))
+                {
+                    yield return entry;
+                }
+            }
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            var programFiles = Environment.GetEnvironmentVariable("ProgramFiles");
+
+            if (!string.IsNullOrWhiteSpace(programFiles))
+            {
+                yield return Path.Combine(programFiles, "dotnet");
+            }
+        }
+        else
+        {
+            yield return "/usr/local/share/dotnet";
+            yield return "/usr/share/dotnet";
+        }
     }
 
     /// <summary>建置結果與標準輸出。</summary>
@@ -80,6 +134,8 @@ public static class DotnetHost
 
         // 診斷訊息是給 agent 讀的，固定用英文，不隨系統語系變動。
         startInfo.Environment["DOTNET_CLI_UI_LANGUAGE"] = "en";
+        // 避免 MSBuild server / 背景 worker 繼承 stdout/stderr 管線導致結束後等待 EOF 卡死。
+        startInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] = "1";
 
         if (workingDirectory is not null)
         {
@@ -91,6 +147,7 @@ public static class DotnetHost
         startInfo.ArgumentList.Add("-c");
         startInfo.ArgumentList.Add("Release");
         startInfo.ArgumentList.Add("--nologo");
+        startInfo.ArgumentList.Add("-nodeReuse:false");
 
         if (extraArgs is not null)
         {
@@ -122,11 +179,18 @@ public static class DotnetHost
                 // 行程剛好自行結束或無權限殺除，不影響逾時判定
             }
 
-            throw new TimeoutException($"dotnet build did not finish within {timeoutValue.TotalMinutes:0} minutes and was terminated.");
+            var duration = timeoutValue.TotalMinutes >= 1
+                ? $"{timeoutValue.TotalMinutes:0} minutes"
+                : $"{Math.Max(1, (int)Math.Ceiling(timeoutValue.TotalSeconds))} seconds";
+            throw new TimeoutException($"dotnet build did not finish within {duration} and was terminated.");
         }
 
-        var stdout = stdoutTask.GetAwaiter().GetResult();
-        var stderr = stderrTask.GetAwaiter().GetResult();
+        // 若仍有子行程繼承管線未關，有限度等待排空以免永久卡死。
+        var drain = Task.WhenAll(stdoutTask, stderrTask);
+        drain.Wait(TimeSpan.FromSeconds(5));
+
+        var stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+        var stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
 
         return new BuildExecution(process.ExitCode == 0, stdout, stderr, process.ExitCode);
     }

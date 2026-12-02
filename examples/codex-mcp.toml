@@ -1,5 +1,5 @@
 # 把這一段合併到 Codex 的本機 MCP 設定。
-# 先執行 dotnet tool install -g RimWorldModMcp，之後指令會在 PATH 上。
+# 若以全域 dotnet tool 安裝，直接用 "rimworld-mod-mcp"；若下載單一執行檔，改填執行檔完整路徑。
 [mcp_servers.rimworld-mod-mcp]
-command = "C:\\path\\to\\rimworld-mod-mcp\\src\\RimWorldModMcp.Server\\bin\\Release\\net10.0\\RimWorldModMcp.Server.exe"
+command = "rimworld-mod-mcp"
 args = ["stdio"]

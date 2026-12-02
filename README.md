@@ -4,7 +4,7 @@
 [![MCP](https://img.shields.io/badge/MCP-Model_Context_Protocol-blue)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A local-only [Model Context Protocol](https://modelcontextprotocol.io/) server that lets Claude Code, Codex, and other MCP clients research RimWorld's API and Defs, create and build mods, validate assets, and test them in an isolated game session.
+A local-only [Model Context Protocol](https://modelcontextprotocol.io/) server that lets Claude Code, Codex, and other MCP clients research RimWorld's API and Defs, inspect installed mods, and test mods in an isolated game session.
 
 This project is inspired by [Modmixer](https://github.com/lebek/modmixer) but is an independent implementation: it contains no Modmixer source code, does not depend on Modmixer, and never communicates with Modmixer or any other external service.
 
@@ -151,7 +151,7 @@ Templates live in [examples/](examples/): [Claude Code](examples/claude-code.mcp
 | --- | --- |
 | `list_installed_mods` | List local and Workshop mods. Filter with `package_id` and page with `limit`/`offset`; `include_details` adds the path, dependencies and versions. |
 
-`search_source`, `find_def_usages`, and the symbol tools decompile and index an installed mod in the background the first time you scope them to it. Each assembly is keyed `mod:<packageId>:<relative DLL path>`, e.g. `mod:cj.rimtalk:1.7/Assemblies/RimTalk.dll`.
+`search_source` and `find_def_usages` decompile and index an installed mod in the background the first time you pass `package_id` (after which `read_symbol`, `list_symbols`, and `read_source_file` can query it too). Each assembly is keyed `mod:<packageId>:<relative DLL path>`, e.g. `mod:cj.rimtalk:1.7/Assemblies/RimTalk.dll`.
 
 The tool set deliberately covers only what an AI coding agent cannot do on its own: querying Defs and decompiled source from the game and other mods, and launching the game in an isolated test session. Creating files, building with `dotnet build`, and snapshots are things the agent already does natively, so no tools are provided for them — use Git for version control.
 
@@ -162,9 +162,9 @@ The tool set deliberately covers only what an AI coding agent cannot do on its o
 | `run_test_cycle` | Launch RimWorld in an isolated session to test a mod. Use it for in-game acceptance (time-speed feel, rendering) that static analysis cannot cover. Several sessions can run at once, each with its own `run_id`. |
 | `test_status` | Current session state: whether the bridge and daemon are healthy, and `game`, the in-game state the bridge last reported (`program_state` Entry/MapInitializing/Playing, `map_loaded`, `tick`, `paused`, `time_speed`, `loading`, `open_windows`, `colonists`, `age_ms`). Pass `wait_for_state=Playing` to block until the map is up. |
 | `stop_test` | Stop the session and clean up; requires `confirm: true`. |
+| `list_test_diagnostics` | List collected errors and warnings. Poll incrementally with `since_at`/`since_sequence` (previous `latest_at`/`latest_sequence`) and `wait_seconds` to long-poll for new entries instead of re-reading the list. Raise `max_text_length` for a full stack trace. |
 
 `test_status`, `stop_test`, and `list_test_diagnostics` take an optional `run_id`. Without it they use the only active session started from this server (or the one a restarted server left behind, else this server's latest); when several qualify, they ask for `run_id`.
-| `list_test_diagnostics` | List collected errors and warnings. Poll with `since_at` (the previous `latest_at`) and `wait_seconds` to long-poll for new entries instead of re-reading the list. Raise `max_text_length` for a full stack trace. |
 
 ## The three indexing tiers
 
@@ -176,7 +176,7 @@ Indexing is deliberately layered so the most useful data is ready first:
 | 2 | Single-member decompilation | Milliseconds, computed on demand by `read_symbol` |
 | 3 | Full-assembly decompiled source, full-text indexed | Minutes, runs in the background |
 
-Once tier 1 completes, Def search, symbol lookup, inheritance chains, and `read_symbol` all work. Only `search_source` waits on tier 3.
+Once tier 1 completes, Def search, symbol lookup, inheritance chains, and `read_symbol` all work. Only `search_source`, `read_source_file`, and the C# part of `find_def_usages` wait on tier 3.
 
 ## How test sessions stay isolated
 
@@ -236,6 +236,7 @@ Where this project fits:
 | `RIMWORLD_MOD_MCP_PLAYER_LOG` | Override the `Player.log` location. |
 | `RIMWORLD_MOD_MCP_BRIDGE_PORT` | Loopback port for the diagnostics daemon; defaults to 49460. |
 | `RIMWORLD_MOD_MCP_PERF_MARKERS` | Extra markers, separated by `\|`. A `Log.Message` containing `[perf]` or any extra marker is recorded as a `performance` diagnostic (query with `list_test_diagnostics(type=performance)`). |
+| `RIMWORLD_MOD_MCP_LOG_LEVEL` | Minimum stderr log level (`Trace`, `Debug`, `Information`, `Warning`, `Error`, `Critical`, `None`; defaults to `Warning`). |
 | `RIMWORLD_MANAGED_DIR` | Directory containing game assemblies (`Assembly-CSharp.dll` and `UnityStubs.dll`). Injected automatically for bridge builds and legacy mod projects; can be set manually for command-line builds. |
 
 ## Development

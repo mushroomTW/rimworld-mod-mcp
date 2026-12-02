@@ -60,28 +60,35 @@ public sealed partial class PlayerLogTailer(TestSessionStore sessions, Diagnosti
 
         while (await SafeWaitAsync(timer, cancellationToken))
         {
-            var session = sessions.Read();
-
-            // 換一輪測試就丟掉舊的位置，否則第二輪會從第一輪的結尾開始而漏讀。
-            if (session.RunId != currentRun)
+            try
             {
-                currentRun = session.RunId;
-                offsets.Clear();
-            }
+                var session = sessions.Read();
 
-            if (session.State != "running")
+                // 換一輪測試就丟掉舊的位置，否則第二輪會從第一輪的結尾開始而漏讀。
+                if (session.RunId != currentRun)
+                {
+                    currentRun = session.RunId;
+                    offsets.Clear();
+                }
+
+                if (session.State != "running")
+                {
+                    continue;
+                }
+
+                var effective = WithEffectiveLog(session, offsets);
+
+                if (string.IsNullOrEmpty(effective.PlayerLog) || !File.Exists(effective.PlayerLog))
+                {
+                    continue;
+                }
+
+                ReadNewLines(effective, offsets);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
-                continue;
+                // Windows 上並發讀寫或防毒掃描可能拋出暫時性權限／I/O 例外；不讓單次失敗殺死整個監看迴圈。
             }
-
-            var effective = WithEffectiveLog(session, offsets);
-
-            if (string.IsNullOrEmpty(effective.PlayerLog) || !File.Exists(effective.PlayerLog))
-            {
-                continue;
-            }
-
-            ReadNewLines(effective, offsets);
         }
     }
 
@@ -114,7 +121,22 @@ public sealed partial class PlayerLogTailer(TestSessionStore sessions, Diagnosti
 
         if (!offsets.ContainsKey(redirected))
         {
-            offsets[redirected] = session.PlayerLog is not null && offsets.TryGetValue(session.PlayerLog, out var consumed) ? consumed : 0;
+            var consumed = session.PlayerLog is not null && offsets.TryGetValue(session.PlayerLog, out var pos) ? pos : 0;
+
+            try
+            {
+                // 等待 Bridge 把共用檔既有位元組複製完畢再切換，避免複製空窗期因長度較短導致 offset 歸零重讀。
+                if (consumed > 0 && new FileInfo(redirected).Length < consumed)
+                {
+                    return session;
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                return session;
+            }
+
+            offsets[redirected] = consumed;
         }
 
         return session with { PlayerLog = redirected };
@@ -153,7 +175,7 @@ public sealed partial class PlayerLogTailer(TestSessionStore sessions, Diagnosti
         {
             info = new FileInfo(path);
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return;
         }
@@ -170,7 +192,7 @@ public sealed partial class PlayerLogTailer(TestSessionStore sessions, Diagnosti
             // 改由長度、檔頭前綴與 Player-prev.log 戳記判斷。
             creationUtc = OperatingSystem.IsLinux() ? null : info.CreationTimeUtc;
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return;
         }
@@ -183,7 +205,7 @@ public sealed partial class PlayerLogTailer(TestSessionStore sessions, Diagnosti
         {
             prefix = ReadPrefix(path, length);
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return;
         }
@@ -244,9 +266,9 @@ public sealed partial class PlayerLogTailer(TestSessionStore sessions, Diagnosti
                 _identities[path] = (creationUtc, length, prefix);
             }
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            // 遊戲正在寫入時偶爾會讀不到，下一輪再試。
+            // 遊戲正在寫入或 Windows 並發置換診斷檔時偶爾會讀寫失敗，下一輪再試。
         }
     }
 
@@ -264,7 +286,7 @@ public sealed partial class PlayerLogTailer(TestSessionStore sessions, Diagnosti
         {
             return info.Exists ? $"{info.Length}:{info.LastWriteTimeUtc.Ticks}" : "missing";
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return "unknown";
         }

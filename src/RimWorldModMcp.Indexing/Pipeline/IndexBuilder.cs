@@ -98,26 +98,6 @@ public sealed class IndexBuilder(
     /// <summary>全量重建 Def 與符號索引。</summary>
     public IndexBuildResult Rebuild()
     {
-        // 背景的原始碼索引若還在跑，它會在我們清空 source_file 之後繼續往裡寫、
-        // 最後把 source_indexed 覆寫回 true——先叫停再動表。
-        sourceIndexer.Cancel();
-
-        try
-        {
-            return RebuildCore();
-        }
-        catch (SqliteException e) when (SqliteCorruption.IsCorrupt(e))
-        {
-            // 索引完全是衍生快取；資料庫損毀時，清表式重建連交易都開不起來。
-            // Reset 會關閉連線池並一併移除 WAL/SHM，之後僅重試這一次，避免把
-            // 磁碟或權限等非損毀問題藏在無限重試裡。
-            database.Reset();
-            return RebuildCore();
-        }
-    }
-
-    private IndexBuildResult RebuildCore()
-    {
         var paths = locator.Detect();
         paths.ThrowIfUnsupported();
 
@@ -126,14 +106,35 @@ public sealed class IndexBuilder(
             throw new DirectoryNotFoundException("RimWorld Managed or Data directory not found.");
         }
 
+        // 背景的原始碼索引若還在跑，它會在我們清空 source_file 之後繼續往裡寫、
+        // 最後把 source_indexed 覆寫回 true——先叫停再動表。
+        sourceIndexer.Cancel();
+
+        // 寫鎖包住整個重建與損毀 Reset 流程，避免釋放鎖後無鎖刪檔與其他行程競態。
         using var _ = locks.Hold(WriteLockName, new Dictionary<string, string> { ["operation"] = "rebuild_index" });
 
+        try
+        {
+            return RebuildCore(paths);
+        }
+        catch (SqliteException e) when (SqliteCorruption.IsCorrupt(e))
+        {
+            // 索引完全是衍生快取；資料庫損毀時，清表式重建連交易都開不起來。
+            // Reset 會關閉連線池並一併移除 WAL/SHM/journal，之後僅重試這一次，避免把
+            // 磁碟或權限等非損毀問題藏在無限重試裡。
+            database.Reset();
+            return RebuildCore(paths);
+        }
+    }
+
+    private IndexBuildResult RebuildCore(RimWorldPaths paths)
+    {
         var stopwatch = Stopwatch.StartNew();
-        var assemblies = GameAssemblyCatalog.Find(paths.ManagedDir);
+        var assemblies = GameAssemblyCatalog.Find(paths.ManagedDir!);
 
         // Data/ 只走訪一次：Def 掃描、引用候選與指紋計算共用同一份清單，
         // 兩萬個檔案不再走三遍、解析兩遍。
-        var packs = DefFileWalker.Walk(paths.DataDir);
+        var packs = DefFileWalker.Walk(paths.DataDir!);
 
         using var connection = database.Open();
         using var transaction = connection.BeginTransaction();
@@ -142,53 +143,70 @@ public sealed class IndexBuilder(
 
         int defCount;
 
-        using (var candidates = new DefReferenceCandidateWriter(connection))
+        try
         {
-            defCount = DefRepository.Insert(connection, DefDataScan.Run(packs, candidates.Write));
-        }
+            using (var candidates = new DefReferenceCandidateWriter(connection))
+            {
+                defCount = DefRepository.Insert(connection, DefDataScan.Run(packs, candidates.Write));
+            }
 
-        var symbolCount = 0;
-        foreach (var assembly in assemblies)
+            var symbolCount = 0;
+            foreach (var assembly in assemblies)
+            {
+                symbolCount += SymbolRepository.Insert(
+                    connection,
+                    _symbolReader.Read(assembly).Select(s => s with { AssemblyPath = assembly }));
+            }
+
+            // 內容全部就位之後才建全文索引，比逐筆維護快一個數量級。
+            DefRepository.RebuildFts(connection);
+
+            // 引用分析要等 Def 與符號都寫好才能比對。
+            var knownDefNames = DefRepository.DefNames(connection);
+
+            DefReferenceRepository.Insert(connection, DefReferenceAnalyzer.FromDefOfFields(connection, knownDefNames));
+            DefReferenceRepository.ResolveCandidates(connection);
+
+            var referenceCount = DefReferenceRepository.Count(connection);
+
+            var computed = fingerprint.ComputeFrom(paths, packs);
+
+            IndexMetaRepository.Set(connection, "fingerprint", computed ?? string.Empty);
+            IndexMetaRepository.Set(connection, "def_count", defCount.ToString());
+            IndexMetaRepository.Set(connection, "symbol_count", symbolCount.ToString());
+            IndexMetaRepository.Set(connection, "assemblies", string.Join('|', assemblies.Select(Path.GetFileNameWithoutExtension)));
+            IndexMetaRepository.Set(connection, "built_at", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString());
+            IndexMetaRepository.Set(connection, "reference_count", referenceCount.ToString());
+            IndexMetaRepository.Set(connection, "source_indexed", "false");
+
+            // 換掉建置世代：其他行程仍在跑的背景原始碼索引據此放棄寫完成標記（見 SourceIndexer.GenerationKey）。
+            IndexMetaRepository.Set(connection, SourceIndexer.GenerationKey, Guid.NewGuid().ToString("n"));
+
+            transaction.Commit();
+            stopwatch.Stop();
+
+            return new IndexBuildResult(
+                computed,
+                defCount,
+                symbolCount,
+                referenceCount,
+                [.. assemblies.Select(a => Path.GetFileNameWithoutExtension(a))],
+                stopwatch.ElapsedMilliseconds);
+        }
+        finally
         {
-            symbolCount += SymbolRepository.Insert(
-                connection,
-                _symbolReader.Read(assembly).Select(s => s with { AssemblyPath = assembly }));
+            // 若中途失敗，清理連線池連線上的 TEMP TABLE 避免長期佔用暫存空間。
+            try
+            {
+                using var drop = connection.CreateCommand();
+                drop.CommandText = "DROP TABLE IF EXISTS def_ref_candidate;";
+                drop.ExecuteNonQuery();
+            }
+            catch (SqliteException)
+            {
+                // 清理暫存表失敗不遮蔽主例外。
+            }
         }
-
-        // 內容全部就位之後才建全文索引，比逐筆維護快一個數量級。
-        DefRepository.RebuildFts(connection);
-
-        // 引用分析要等 Def 與符號都寫好才能比對。
-        var knownDefNames = DefRepository.DefNames(connection);
-
-        DefReferenceRepository.Insert(connection, DefReferenceAnalyzer.FromDefOfFields(connection, knownDefNames));
-        DefReferenceRepository.ResolveCandidates(connection);
-
-        var referenceCount = DefReferenceRepository.Count(connection);
-
-        var computed = fingerprint.ComputeFrom(paths, packs);
-
-        IndexMetaRepository.Set(connection, "fingerprint", computed ?? string.Empty);
-        IndexMetaRepository.Set(connection, "def_count", defCount.ToString());
-        IndexMetaRepository.Set(connection, "symbol_count", symbolCount.ToString());
-        IndexMetaRepository.Set(connection, "assemblies", string.Join('|', assemblies.Select(Path.GetFileNameWithoutExtension)));
-        IndexMetaRepository.Set(connection, "built_at", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString());
-        IndexMetaRepository.Set(connection, "reference_count", referenceCount.ToString());
-        IndexMetaRepository.Set(connection, "source_indexed", "false");
-
-        // 換掉建置世代：其他行程仍在跑的背景原始碼索引據此放棄寫完成標記（見 SourceIndexer.GenerationKey）。
-        IndexMetaRepository.Set(connection, SourceIndexer.GenerationKey, Guid.NewGuid().ToString("n"));
-
-        transaction.Commit();
-        stopwatch.Stop();
-
-        return new IndexBuildResult(
-            computed,
-            defCount,
-            symbolCount,
-            referenceCount,
-            [.. assemblies.Select(a => Path.GetFileNameWithoutExtension(a))],
-            stopwatch.ElapsedMilliseconds);
     }
 
     /// <summary>回報索引是否仍與目前安裝一致。</summary>
@@ -210,33 +228,18 @@ public sealed class IndexBuilder(
             return new IndexStatus(false, healthy, busy, null, 0, 0, false, new SourceIndexState(false, 0, null));
         }
 
-        using var connection = database.Open();
-
-        string? stored = null;
-
         try
         {
-            stored = IndexMetaRepository.Get(connection, "fingerprint");
-        }
-        catch (SqliteException e) when (SqliteCorruption.IsTransientBusy(e))
-        {
-            // DELETE journal 模式下讀者也會被寫鎖擋住。狀態工具仍應該回答
-            // 「有人在寫」而不是整個失敗，所以這裡吞掉並讓下面的 busy 說明原因。
-        }
-        catch (SqliteException e) when (SqliteCorruption.IsCorrupt(e))
-        {
-            // Check 通過後資料表仍可能損毀（競態）：降級為不健康而非拋錯。
-            return CorruptStatus(null);
-        }
+            using var connection = database.Open();
 
-        // 兩邊都必須是實際算得出來的值才談得上一致；
-        // 偵測不到遊戲時 current 為 null，這種情況一律視為不新鮮。
-        var fresh = current is not null
-            && !string.IsNullOrEmpty(stored)
-            && string.Equals(stored, current, StringComparison.Ordinal);
+            var stored = IndexMetaRepository.Get(connection, "fingerprint");
 
-        try
-        {
+            // 兩邊都必須是實際算得出來的值才談得上一致；
+            // 偵測不到遊戲時 current 為 null，這種情況一律視為不新鮮。
+            var fresh = current is not null
+                && !string.IsNullOrEmpty(stored)
+                && string.Equals(stored, current, StringComparison.Ordinal);
+
             return new IndexStatus(
                 fresh,
                 healthy,
@@ -247,11 +250,21 @@ public sealed class IndexBuilder(
                 IndexMetaRepository.Get(connection, "source_indexed") == "true",
                 SourceIndexState(connection));
         }
+        catch (SqliteException e) when (SqliteCorruption.IsTransientBusy(e))
+        {
+            // Check 通過後若其他寫者取得寫鎖：結構化回報 busy=true，避免誤觸發重建或拋出例外。
+            return BusyStatus();
+        }
         catch (SqliteException e) when (SqliteCorruption.IsCorrupt(e))
         {
-            return CorruptStatus(stored);
+            // Check 通過後資料表仍可能損毀（競態）：降級為不健康而非拋錯。
+            return CorruptStatus(null);
         }
     }
+
+    /// <summary>忙碌時的降級狀態：明確回報 busy=true、healthy=false。</summary>
+    private static IndexStatus BusyStatus()
+        => new(false, false, true, null, 0, 0, false, new SourceIndexState(false, 0, null));
 
     /// <summary>損毀時的降級狀態：結構化回報不健康，不再依賴資料表內容。</summary>
     private static IndexStatus CorruptStatus(string? stored)

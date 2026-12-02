@@ -63,7 +63,7 @@ public sealed class IndexFingerprint
             return null;
         }
 
-        var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
         if (paths.InstallRoot is not null)
         {

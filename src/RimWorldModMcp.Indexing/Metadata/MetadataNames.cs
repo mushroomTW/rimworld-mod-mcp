@@ -5,15 +5,17 @@ namespace RimWorldModMcp.Indexing.Metadata;
 /// <summary>從 metadata 控制代碼組出完整型別名稱。</summary>
 internal static class MetadataNames
 {
+    private const int MaxNestingDepth = 64;
+
     /// <summary>型別定義的完整名稱，巢狀型別以 + 連接外層。</summary>
-    internal static string FullName(MetadataReader reader, TypeDefinition type)
+    internal static string FullName(MetadataReader reader, TypeDefinition type, int depth = 0)
     {
         var name = reader.GetString(type.Name);
 
-        if (type.IsNested)
+        if (type.IsNested && depth < MaxNestingDepth)
         {
             var declaring = reader.GetTypeDefinition(type.GetDeclaringType());
-            return FullName(reader, declaring) + "+" + name;
+            return FullName(reader, declaring, depth + 1) + "+" + name;
         }
 
         var ns = reader.GetString(type.Namespace);
@@ -21,14 +23,14 @@ internal static class MetadataNames
     }
 
     /// <summary>型別參考的完整名稱。</summary>
-    internal static string FullName(MetadataReader reader, TypeReference type)
+    internal static string FullName(MetadataReader reader, TypeReference type, int depth = 0)
     {
         var name = reader.GetString(type.Name);
 
-        if (type.ResolutionScope.Kind == HandleKind.TypeReference)
+        if (type.ResolutionScope.Kind == HandleKind.TypeReference && depth < MaxNestingDepth)
         {
             var declaring = reader.GetTypeReference((TypeReferenceHandle)type.ResolutionScope);
-            return FullName(reader, declaring) + "+" + name;
+            return FullName(reader, declaring, depth + 1) + "+" + name;
         }
 
         var ns = reader.GetString(type.Namespace);
@@ -43,15 +45,22 @@ internal static class MetadataNames
             return null;
         }
 
-        return handle.Kind switch
+        try
         {
-            HandleKind.TypeDefinition => FullName(reader, reader.GetTypeDefinition((TypeDefinitionHandle)handle)),
-            HandleKind.TypeReference => FullName(reader, reader.GetTypeReference((TypeReferenceHandle)handle)),
-            HandleKind.TypeSpecification => reader
-                .GetTypeSpecification((TypeSpecificationHandle)handle)
-                .DecodeSignature(SignatureTypeProvider.Instance, context),
-            _ => null,
-        };
+            return handle.Kind switch
+            {
+                HandleKind.TypeDefinition => FullName(reader, reader.GetTypeDefinition((TypeDefinitionHandle)handle)),
+                HandleKind.TypeReference => FullName(reader, reader.GetTypeReference((TypeReferenceHandle)handle)),
+                HandleKind.TypeSpecification => reader
+                    .GetTypeSpecification((TypeSpecificationHandle)handle)
+                    .DecodeSignature(SignatureTypeProvider.Instance, context),
+                _ => null,
+            };
+        }
+        catch (BadImageFormatException)
+        {
+            return null;
+        }
     }
 
     /// <summary>把 metadata 的 arity 標記（List`1）換成可讀的泛型參數列表。</summary>

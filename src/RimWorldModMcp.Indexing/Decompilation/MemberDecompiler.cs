@@ -61,33 +61,42 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
             return null;
         }
 
-        if (TryHandle(assemblyPath).Handle is not { } entry)
+        var attempt = TryAcquireHandle(assemblyPath);
+
+        if (attempt.Handle is not { } entry)
         {
             return null;
         }
 
-        lock (entry.Gate)
+        try
         {
-            try
+            lock (entry.Gate)
             {
-                var source = handle.Kind switch
+                try
                 {
-                    HandleKind.TypeDefinition
-                        or HandleKind.MethodDefinition
-                        or HandleKind.PropertyDefinition
-                        or HandleKind.FieldDefinition
-                        or HandleKind.EventDefinition => entry.Decompiler.DecompileAsString(handle),
-                    _ => null,
-                };
+                    var source = handle.Kind switch
+                    {
+                        HandleKind.TypeDefinition
+                            or HandleKind.MethodDefinition
+                            or HandleKind.PropertyDefinition
+                            or HandleKind.FieldDefinition
+                            or HandleKind.EventDefinition => entry.Decompiler.DecompileAsString(handle),
+                        _ => null,
+                    };
 
-                // 反編譯器在 Windows 產出 CRLF；只回 \n，與 read_source_file 一致，也省下每行一個跳脫字元。
-                return source?.Replace("\r\n", "\n", StringComparison.Ordinal);
+                    // 反編譯器在 Windows 產出 CRLF；只回 \n，與 read_source_file 一致，也省下每行一個跳脫字元。
+                    return source?.Replace("\r\n", "\n", StringComparison.Ordinal);
+                }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    // 個別成員反編譯失敗（泛型特化、混淆過的 IL 等）不應該讓整個查詢失敗。
+                    return null;
+                }
             }
-            catch (Exception e) when (e is not OutOfMemoryException)
-            {
-                // 個別成員反編譯失敗（泛型特化、混淆過的 IL 等）不應該讓整個查詢失敗。
-                return null;
-            }
+        }
+        finally
+        {
+            entry.Release();
         }
     }
 
@@ -118,83 +127,82 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
         Action<string>? onTypeSkipped = null,
         CancellationToken cancellationToken = default)
     {
-        var attempt = TryHandle(assemblyPath);
+        var results = new List<(string Path, string Text)>();
+        DecompileAll(assemblyPath, (path, text) => results.Add((path, text)), onUnavailable, onTypeSkipped, cancellationToken);
+        return results;
+    }
+
+    /// <summary>
+    /// 以串流回呼反編譯整個組件：在單次釘選生命週期內逐型別交給 <paramref name="onType"/>，
+    /// 避免把整顆大型組件（上百 MB）同時留在記憶體裡，並讓分批寫入與進度回報真正生效。
+    /// </summary>
+    public void DecompileAll(
+        string assemblyPath,
+        Action<string, string> onType,
+        Action<string>? onUnavailable = null,
+        Action<string>? onTypeSkipped = null,
+        CancellationToken cancellationToken = default)
+    {
+        var attempt = TryAcquireHandle(assemblyPath);
 
         if (attempt.Handle is not { } entry)
         {
             onUnavailable?.Invoke(attempt.Error ?? $"Could not load the assembly: {assemblyPath}");
-            return [];
+            return;
         }
-
-        Interlocked.Increment(ref entry.PinCount);
 
         try
         {
-            var results = new List<(string Path, string Text)>();
             var reader = entry.File.Metadata;
 
-            try
+            foreach (var typeHandle in reader.TypeDefinitions)
             {
-                foreach (var typeHandle in reader.TypeDefinitions)
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var type = reader.GetTypeDefinition(typeHandle);
+                var name = reader.GetString(type.Name);
+
+                // 巢狀型別會跟著外層一起輸出；編譯器產生的型別沒有閱讀價值。
+                if (type.IsNested || name.StartsWith('<') || name == "<Module>")
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
+                    continue;
+                }
 
-                    var type = reader.GetTypeDefinition(typeHandle);
-                    var name = reader.GetString(type.Name);
+                string text;
 
-                    // 巢狀型別會跟著外層一起輸出；編譯器產生的型別沒有閱讀價值。
-                    if (type.IsNested || name.StartsWith('<') || name == "<Module>")
+                lock (entry.Gate)
+                {
+                    try
                     {
-                        continue;
+                        text = entry.Decompiler.DecompileTypeAsString(
+                            new FullTypeName(Metadata.MetadataNames.FullName(reader, type)));
                     }
-
-                    string text;
-
-                    lock (entry.Gate)
+                    catch (Exception e) when (e is not OutOfMemoryException)
                     {
+                        // ILSpy 對個別型別失敗是常態，跳過就好。
                         try
                         {
-                            text = entry.Decompiler.DecompileTypeAsString(
-                                new FullTypeName(Metadata.MetadataNames.FullName(reader, type)));
+                            onTypeSkipped?.Invoke(Metadata.MetadataNames.FullName(reader, type));
                         }
-                        catch (Exception e) when (e is not OutOfMemoryException)
+                        catch
                         {
-                            // ILSpy 對個別型別失敗是常態，跳過就好——這對應 Python 版
-                            // 「returncode 非 0 但有產出 .cs 就算成功」的寬容規則。
-                            // 並行淘汰造成的 ObjectDisposedException 也在這裡被吃掉，
-                            // 變成該型別的靜默跳過，而不是整個組件失敗。
-                            try
-                            {
-                                onTypeSkipped?.Invoke(Metadata.MetadataNames.FullName(reader, type));
-                            }
-                            catch
-                            {
-                                // 統計回呼不可影響反編譯主流程。
-                            }
-
-                            continue;
+                            // 統計回呼不可影響反編譯主流程。
                         }
+
+                        continue;
                     }
-
-                    var ns = reader.GetString(type.Namespace);
-                    var path = string.IsNullOrEmpty(ns) ? $"{name}.cs" : $"{ns.Replace('.', '/')}/{name}.cs";
-
-                    results.Add((path, text));
                 }
-            }
-            catch (ObjectDisposedException)
-            {
-                // 鎖之外的 reader 存取（列舉 TypeDefinitions、讀取定義）在控制代碼
-                // 被並行處置時拋出——實務上只剩「檔案在列舉期間被更新」的舊映像路徑，
-                // TrimCache 已因釘選而略過。回傳已收集的部分而不是讓例外逃出，
-                // 否則整個 Mod 索引失敗並被記成永久錯誤。
-            }
 
-            return results;
+                var ns = reader.GetString(type.Namespace);
+                var path = string.IsNullOrEmpty(ns) ? $"{name}.cs" : $"{ns.Replace('.', '/')}/{name}.cs";
+
+                // 統一換行為 \n，避免 Windows 上每次查詢都逐行 TrimEnd('\r')。
+                onType(path, text.Replace("\r\n", "\n", StringComparison.Ordinal));
+            }
         }
         finally
         {
-            Interlocked.Decrement(ref entry.PinCount);
+            entry.Release();
         }
     }
 
@@ -204,7 +212,7 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
         {
             if (attempt.IsValueCreated && attempt.Value.Handle is { } handle)
             {
-                handle.Dispose();
+                handle.Retire();
             }
         }
 
@@ -212,18 +220,28 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
     }
 
     /// <summary>
-    /// 取得組件的反編譯控制代碼。**不拋例外，且失敗不會被快取**——呼叫端拿到的
-    /// <see cref="Attempt"/> 帶著失敗原因，下次呼叫會重新嘗試。
+    /// 取得並釘選組件的反編譯控制代碼（呼叫端負責呼叫 <c>Release()</c>）。
+    /// **不拋例外，且失敗不會被快取**。
     /// </summary>
-    private Attempt TryHandle(string assemblyPath)
+    private Attempt TryAcquireHandle(string assemblyPath)
     {
-        // 快取鍵必須包含檔案的大小與時間戳。這個物件是 singleton、而且
-        // PrefetchEntireImage 已把整個映像讀進記憶體——只用路徑當鍵的話，
-        // 使用者更新遊戲或 Mod 之後仍會從快取住的「舊映像」反編譯出舊程式碼，
-        // 連 force 重建都救不回來。
-        var stamp = Stamp(assemblyPath);
+        string stamp;
 
-        // 迴圈只會在「檔案在讀取期間被換掉」時多跑一輪；上限是防禦性的。
+        try
+        {
+            if (!File.Exists(assemblyPath))
+            {
+                return new Attempt(null, $"Assembly file not found: {assemblyPath}");
+            }
+
+            stamp = Stamp(assemblyPath);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return new Attempt(null, $"Could not inspect assembly ({e.GetType().Name}): {e.Message}");
+        }
+
+        // 迴圈只會在「檔案在讀取期間被換掉」或「剛被淘汰」時多跑一輪；上限是防禦性的。
         for (var attempt = 0; attempt < 4; attempt++)
         {
             var lazy = _handles.GetOrAdd(
@@ -233,7 +251,6 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
             var result = lazy.Value;
 
             // 載入失敗：移除條目，讓下一次呼叫重新嘗試，然後把原因往上傳。
-            // 這一步就是「失敗不被永久記住」的關鍵。
             if (result.Handle is null)
             {
                 _handles.TryRemove(new KeyValuePair<string, Lazy<Attempt>>(assemblyPath, lazy));
@@ -242,22 +259,21 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
 
             if (result.Handle.FileStamp == stamp)
             {
+                if (!result.Handle.TryPin())
+                {
+                    // 已被並行淘汰或退場：重試取得新條目。
+                    continue;
+                }
+
                 Volatile.Write(ref result.Handle.LastUsedTicks, Environment.TickCount64);
                 TrimCache();
                 return result;
             }
 
-            // 檔案已被更新：丟掉舊映像重載，順便回收記憶體。
-            // 釘選中（DecompileAll 物化中）不處置舊映像：列舉仍拿著它的 reader，
-            // 處置會讓列舉拋 ObjectDisposedException。只從字典移除，舊映像由
-            // 列舉的參考維持，GC 會回收；漏一個舊映像比整個索引失敗便宜。
-            if (_handles.TryRemove(new KeyValuePair<string, Lazy<Attempt>>(assemblyPath, lazy))
-                && Volatile.Read(ref result.Handle.PinCount) == 0)
+            // 檔案已被更新：自字典移除並標記退場；若仍有進行中的使用者，會等最後一個 Release() 才處置。
+            if (_handles.TryRemove(new KeyValuePair<string, Lazy<Attempt>>(assemblyPath, lazy)))
             {
-                lock (result.Handle.Gate)
-                {
-                    result.Handle.Dispose();
-                }
+                result.Handle.Retire();
             }
         }
 
@@ -266,11 +282,6 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
 
     /// <summary>
     /// 把快取修剪到 <see cref="MaxCachedAssemblies"/> 以內，淘汰最久沒被取用的組件。
-    ///
-    /// <para>
-    /// 淘汰是必要的而不是最佳化：每個條目都常駐一份完整映像，而這個類別的生命週期
-    /// 等於整個 server 會期。上限很小（8），所以線性掃描找最舊的成本可忽略。
-    /// </para>
     /// </summary>
     private void TrimCache()
     {
@@ -279,7 +290,7 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
             var victim = _handles
                 .Where(entry => entry.Value.IsValueCreated
                     && entry.Value.Value.Handle is not null
-                    && Volatile.Read(ref entry.Value.Value.Handle.PinCount) == 0)
+                    && !entry.Value.Value.Handle.IsPinned)
                 .OrderBy(entry => Volatile.Read(ref entry.Value.Value.Handle!.LastUsedTicks))
                 .FirstOrDefault();
 
@@ -289,12 +300,7 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
                 return;
             }
 
-            var handle = victim.Value.Value.Handle!;
-
-            lock (handle.Gate)
-            {
-                handle.Dispose();
-            }
+            victim.Value.Value.Handle!.Retire();
         }
     }
 
@@ -331,10 +337,17 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
 
     private sealed class DecompilerHandle : IDisposable
     {
-        private DecompilerHandle(PEFile file, CSharpDecompiler decompiler, string fileStamp)
+        private readonly IDisposable? _resolverDisposable;
+        private readonly Lock _lifecycleGate = new();
+        private int _pinCount;
+        private bool _retired;
+        private bool _disposed;
+
+        private DecompilerHandle(PEFile file, CSharpDecompiler decompiler, IDisposable? resolverDisposable, string fileStamp)
         {
             File = file;
             Decompiler = decompiler;
+            _resolverDisposable = resolverDisposable;
             FileStamp = fileStamp;
         }
 
@@ -348,44 +361,116 @@ public sealed class MemberDecompiler(RimWorldLocator locator) : IDisposable
         /// <summary>最後一次被取用的單調毫秒（<see cref="Environment.TickCount64"/>）。淘汰時挑最舊的。</summary>
         internal long LastUsedTicks;
 
-        /// <summary>進行中的 <c>DecompileAll</c> 物化數。非 0 時 <see cref="TrimCache"/> 不得淘汰。</summary>
-        internal int PinCount;
+        internal bool IsPinned => Volatile.Read(ref _pinCount) > 0;
 
         internal Lock Gate { get; } = new();
+
+        internal bool TryPin()
+        {
+            lock (_lifecycleGate)
+            {
+                if (_retired || _disposed)
+                {
+                    return false;
+                }
+
+                _pinCount++;
+                return true;
+            }
+        }
+
+        internal void Release()
+        {
+            var shouldDispose = false;
+
+            lock (_lifecycleGate)
+            {
+                if (_pinCount > 0)
+                {
+                    _pinCount--;
+                }
+
+                if (_retired && _pinCount == 0 && !_disposed)
+                {
+                    _disposed = true;
+                    shouldDispose = true;
+                }
+            }
+
+            if (shouldDispose)
+            {
+                Dispose();
+            }
+        }
+
+        internal void Retire()
+        {
+            var shouldDispose = false;
+
+            lock (_lifecycleGate)
+            {
+                _retired = true;
+
+                if (_pinCount == 0 && !_disposed)
+                {
+                    _disposed = true;
+                    shouldDispose = true;
+                }
+            }
+
+            if (shouldDispose)
+            {
+                Dispose();
+            }
+        }
 
         internal static DecompilerHandle Create(string assemblyPath, string stamp, string? managedDirectory)
         {
             var file = OpenImage(assemblyPath);
+            IDisposable? resolverDisposable = null;
 
-            // resolver 必須指向 Managed 目錄，否則跨組件的型別全都解析成 ??。
-            // 參考組件也要用同樣的 streamOptions：resolver 預設會 memory-map 同目錄的 DLL
-            // 並跟著這個常駐快取一起活著，使用者的 dotnet build 會撞上 MSB3021／MSB3027。
-            var resolver = new UniversalAssemblyResolver(
-                assemblyPath,
-                throwOnError: false,
-                file.DetectTargetFrameworkId(),
-                streamOptions: ImageStreamOptions);
-
-            // Mod 組件放在自己的 Assemblies/ 底下，resolver 預設只搜那裡與目標框架的
-            // 參考目錄，Assembly-CSharp 與 UnityEngine 全都解析不到——反編譯結果會塞滿
-            // 「Unknown result type (might be due to invalid IL or missing references)」。
-            // 把遊戲的受控組件目錄加進搜尋路徑；net472 的 Mod 參考的 mscorlib 也靠它。
-            if (managedDirectory is not null && Directory.Exists(managedDirectory))
+            try
             {
-                resolver.AddSearchDirectory(managedDirectory);
+                // resolver 必須指向 Managed 目錄，否則跨組件的型別全都解析成 ??。
+                var resolver = new UniversalAssemblyResolver(
+                    assemblyPath,
+                    throwOnError: false,
+                    file.DetectTargetFrameworkId(),
+                    streamOptions: ImageStreamOptions);
+
+                if (managedDirectory is not null && Directory.Exists(managedDirectory))
+                {
+                    resolver.AddSearchDirectory(managedDirectory);
+                }
+
+                var settings = new DecompilerSettings
+                {
+                    ThrowOnAssemblyResolveErrors = false,
+                    RemoveDeadCode = false,
+                    ShowXmlDocumentation = false,
+                };
+
+                var wrapped = UnityStubsResolver.Wrap(resolver, managedDirectory);
+                resolverDisposable = wrapped as IDisposable;
+
+                return new DecompilerHandle(file, new CSharpDecompiler(file, wrapped, settings), resolverDisposable, stamp);
             }
-
-            var settings = new DecompilerSettings
+            catch
             {
-                ThrowOnAssemblyResolveErrors = false,
-                RemoveDeadCode = false,
-                ShowXmlDocumentation = false,
-            };
-
-            return new DecompilerHandle(file, new CSharpDecompiler(file, UnityStubsResolver.Wrap(resolver, managedDirectory), settings), stamp);
+                resolverDisposable?.Dispose();
+                file.Dispose();
+                throw;
+            }
         }
 
-        public void Dispose() => File.Dispose();
+        public void Dispose()
+        {
+            lock (Gate)
+            {
+                _resolverDisposable?.Dispose();
+                File.Dispose();
+            }
+        }
     }
 
     /// <summary>

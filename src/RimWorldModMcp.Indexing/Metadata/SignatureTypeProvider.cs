@@ -50,13 +50,33 @@ internal sealed class SignatureTypeProvider : ISignatureTypeProvider<string, Gen
     public string GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind)
         => MetadataNames.FullName(reader, reader.GetTypeReference(handle));
 
+    [ThreadStatic]
+    private static int _specDepth;
+
+    private const int MaxSpecDepth = 64;
+
     public string GetTypeFromSpecification(MetadataReader reader, GenericContext genericContext, TypeSpecificationHandle handle, byte rawTypeKind)
-        => reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+    {
+        if (_specDepth >= MaxSpecDepth)
+        {
+            return "object";
+        }
+
+        _specDepth++;
+        try
+        {
+            return reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+        }
+        finally
+        {
+            _specDepth--;
+        }
+    }
 
     public string GetSZArrayType(string elementType) => elementType + "[]";
 
     public string GetArrayType(string elementType, ArrayShape shape)
-        => elementType + "[" + new string(',', Math.Max(shape.Rank - 1, 0)) + "]";
+        => elementType + "[" + new string(',', Math.Clamp(shape.Rank - 1, 0, 32)) + "]";
 
     public string GetByReferenceType(string elementType) => "ref " + elementType;
 

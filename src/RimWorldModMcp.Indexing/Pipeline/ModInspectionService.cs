@@ -47,9 +47,10 @@ public sealed record ModSearchResult(
 public sealed class ModInspectionService(
     IndexDatabase database,
     MemberDecompiler decompiler,
-    CriticalSectionLock locks)
+    CriticalSectionLock locks) : IDisposable
 {
     private readonly AssemblySymbolReader _symbolReader = new();
+    private readonly CancellationTokenSource _shutdown = new();
 
     /// <summary>
     /// 等 <c>rebuild_index</c> 放掉寫鎖的上限。
@@ -152,10 +153,10 @@ public sealed class ModInspectionService(
             }
 
             var sources = decompiler
-                .DecompileAll(assembly, onUnavailable: reason => assemblyError ??= reason)
+                .DecompileAll(assembly, onUnavailable: reason => assemblyError ??= reason, cancellationToken: _shutdown.Token)
                 .ToList();
 
-            var sourceCount = 0;
+            var sourceCount = sources.Count;
 
             // 只有這一段（毫秒級的 DB 寫入）需要跟 rebuild_index 互斥。反編譯在上面、
             // 在鎖外完成——把它包進鎖內會讓一次 rebuild 被卡住好幾分鐘。
@@ -170,12 +171,7 @@ public sealed class ModInspectionService(
             ClearAssembly(connection, key);
 
             SymbolRepository.Insert(connection, symbols);
-
-            foreach (var (path, text) in sources)
-            {
-                SourceFileRepository.Insert(connection, key, path, text);
-                sourceCount++;
-            }
+            SourceFileRepository.InsertBatch(connection, key, sources);
 
             // 無法載入的組件仍然寫入 stamp：否則 IsIndexed 永遠回 false，
             // 每次 search_source 都會重新反編譯這個 Mod 的其餘組件（分鐘級）。
@@ -260,25 +256,7 @@ public sealed class ModInspectionService(
             .ToHashSet(StringComparer.Ordinal);
 
         using var connection = database.Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT assembly FROM symbol WHERE assembly LIKE $like ESCAPE '\'
-            UNION
-            SELECT assembly FROM source_file WHERE assembly LIKE $like ESCAPE '\';
-            """;
-        command.Parameters.AddWithValue("$like", AssemblyLike(packageId, null));
-
-        using var reader = command.ExecuteReader();
-
-        while (reader.Read())
-        {
-            if (!live.Contains(reader.GetString(0)))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return ReadModAssemblies(connection, packageId).Any(key => !live.Contains(key));
     }
 
     /// <summary>所有組件的 stamp 都與快取一致才算已索引。只讀，不取鎖。</summary>
@@ -321,12 +299,16 @@ public sealed class ModInspectionService(
         {
             Inspect(packageId, modPath);
         }
+        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
+        {
+            // 主機關閉中取消背景 Mod 索引：不記為永久失敗。
+        }
         catch (Microsoft.Data.Sqlite.SqliteException e) when (SqliteCorruption.IsCorrupt(e))
         {
             // 損毀不是這個 Mod 的問題，重試也救不回來；下一次查詢會自動重建資料庫（並清掉這筆）。
             _indexErrors[packageId] = new IndexFailure(
                 $"{e.Message} The index database is corrupt; it is rebuilt automatically within a minute, so search again then.",
-                Stamps(FindAssemblies(modPath)));
+                SafeStamps(modPath));
         }
         catch (Microsoft.Data.Sqlite.SqliteException e) when (SqliteCorruption.IsTransientBusy(e))
         {
@@ -343,12 +325,56 @@ public sealed class ModInspectionService(
         }
         catch (Exception e)
         {
-            _indexErrors[packageId] = new IndexFailure(e.Message, Stamps(FindAssemblies(modPath)));
+            _indexErrors[packageId] = new IndexFailure(e.Message, SafeStamps(modPath));
         }
         finally
         {
             _indexing.TryRemove(packageId, out _);
         }
+    }
+
+    private static string SafeStamps(string modPath)
+    {
+        try
+        {
+            return Stamps(FindAssemblies(modPath));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>取消所有進行中的背景 Mod 索引並短暫等待收尾，供主機關閉時呼叫。</summary>
+    public void Cancel()
+    {
+        if (!_shutdown.IsCancellationRequested)
+        {
+            _shutdown.Cancel();
+        }
+
+        var running = _indexing.Values
+            .Where(lazy => lazy.IsValueCreated)
+            .Select(lazy => lazy.Value)
+            .ToArray();
+
+        if (running.Length > 0)
+        {
+            try
+            {
+                Task.WaitAll(running, TimeSpan.FromSeconds(5));
+            }
+            catch (AggregateException)
+            {
+                // 背景工作已各自處理取消與例外。
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        Cancel();
+        _shutdown.Dispose();
     }
 
     /// <summary>
@@ -360,6 +386,9 @@ public sealed class ModInspectionService(
     /// <summary>清除一個 Mod 的所有索引資料。</summary>
     public void Forget(string packageId)
     {
+        using var modLock = locks.Hold(LockName(packageId), WriteLockWait, WriteLockDetails(packageId, "forget_mod"));
+        using var writeLock = locks.Hold(IndexBuilder.WriteLockName, WriteLockWait, WriteLockDetails(packageId, "forget_mod"));
+
         using var connection = database.Open();
         using var transaction = connection.BeginTransaction();
 
@@ -383,6 +412,7 @@ public sealed class ModInspectionService(
         }
 
         transaction.Commit();
+        _indexErrors.TryRemove(packageId, out _);
     }
 
     /// <summary>寫鎖的持有者資訊，寫進鎖檔供殘骸診斷用。</summary>
@@ -485,7 +515,7 @@ public sealed class ModInspectionService(
     public static void ForgetAll(Microsoft.Data.Sqlite.SqliteConnection connection)
     {
         using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM index_meta WHERE key LIKE 'mod_stamp:%';";
+        command.CommandText = @"DELETE FROM index_meta WHERE key LIKE 'mod\_stamp:%' ESCAPE '\';";
         command.ExecuteNonQuery();
     }
 
@@ -493,29 +523,9 @@ public sealed class ModInspectionService(
     private static void ForgetStale(Microsoft.Data.Sqlite.SqliteConnection connection, string packageId, IEnumerable<string> liveKeys)
     {
         var live = liveKeys.ToHashSet(StringComparer.Ordinal);
-        var stale = new HashSet<string>(StringComparer.Ordinal);
-
-        using (var command = connection.CreateCommand())
-        {
-            command.CommandText = """
-                SELECT assembly FROM symbol WHERE assembly LIKE $like ESCAPE '\'
-                UNION
-                SELECT assembly FROM source_file WHERE assembly LIKE $like ESCAPE '\';
-                """;
-            command.Parameters.AddWithValue("$like", AssemblyLike(packageId, null));
-
-            using var reader = command.ExecuteReader();
-
-            while (reader.Read())
-            {
-                var key = reader.GetString(0);
-
-                if (!live.Contains(key))
-                {
-                    stale.Add(key);
-                }
-            }
-        }
+        var stale = ReadModAssemblies(connection, packageId)
+            .Where(key => !live.Contains(key))
+            .ToList();
 
         if (stale.Count == 0)
         {
@@ -537,10 +547,35 @@ public sealed class ModInspectionService(
         transaction.Commit();
     }
 
+    private static List<string> ReadModAssemblies(Microsoft.Data.Sqlite.SqliteConnection connection, string packageId)
+    {
+        var keys = new List<string>();
+        var prefix = $"mod:{packageId}:";
+        var prefixEnd = $"mod:{packageId};";
+
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT assembly FROM symbol WHERE assembly >= $prefix AND assembly < $prefixEnd
+            UNION
+            SELECT assembly FROM source_file WHERE assembly >= $prefix AND assembly < $prefixEnd;
+            """;
+        command.Parameters.AddWithValue("$prefix", prefix);
+        command.Parameters.AddWithValue("$prefixEnd", prefixEnd);
+
+        using var reader = command.ExecuteReader();
+
+        while (reader.Read())
+        {
+            keys.Add(reader.GetString(0));
+        }
+
+        return keys;
+    }
+
     private static void ClearAssembly(Microsoft.Data.Sqlite.SqliteConnection connection, string key)
     {
-        // source_file 的刪除必須同步 FTS 索引項，交給 repository 的專用方法。
-        SourceFileRepository.DeleteWhereAssemblyLike(connection, FtsQuery.LikeLiteral(key));
+        // source_file 的刪除必須同步 FTS 索引項，並使用精確比對走索引且維持大小寫一致。
+        SourceFileRepository.DeleteAssembly(connection, key);
 
         using var command = connection.CreateCommand();
         command.CommandText = "DELETE FROM symbol WHERE assembly = $key;";

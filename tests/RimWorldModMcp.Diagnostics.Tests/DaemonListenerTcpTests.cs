@@ -280,13 +280,3 @@ public sealed class DaemonListenerTcpTests : IDisposable
         }
     }
 }
-
-/// <summary>
-/// 閒置逾時的測試以數百毫秒量測連線行為。與其他測試平行時，大量以 Thread.Sleep 等鎖的測試
-/// 會拖慢執行緒池，用戶端送出的時間點延後數百毫秒，daemon 便如實判定為閒置而切斷。
-/// 這些測試改在其他測試之後單獨執行。
-/// </summary>
-public sealed class TcpTimingCollection
-{
-    public const string Name = "TCP timing";
-}

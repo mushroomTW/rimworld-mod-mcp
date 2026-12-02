@@ -16,13 +16,13 @@ namespace RimWorldModMcp.Diagnostics;
 public sealed partial class TestSessionRegistry(StoreDirectories store)
 {
     /// <summary>run_id 的格式（見 TestCycleService.Start）。run_id 也來自工具參數，必須驗證後才能拼進路徑。</summary>
-    [GeneratedRegex("^[0-9]{1,20}-[0-9a-f]{8}$")]
+    [GeneratedRegex(@"\A[0-9]{1,20}-[0-9a-f]{8}\z")]
     private static partial Regex RunIdPattern();
 
     public static bool IsValidRunId(string? runId) => runId is not null && RunIdPattern().IsMatch(runId);
 
     /// <summary>場次目錄是否存在。查詢前先檢查：直接取 store 路徑會順手建出目錄。</summary>
-    public bool Exists(string runId) => IsValidRunId(runId) && Directory.Exists(Path.Combine(store.SessionsDirectory, runId));
+    public bool Exists(string runId) => IsValidRunId(runId) && Directory.Exists(Path.Combine(store.SessionsDirectoryPath, runId));
 
     public TestSessionStore Sessions(string runId) => new(Scoped(runId));
 
@@ -32,16 +32,20 @@ public sealed partial class TestSessionRegistry(StoreDirectories store)
 
     public string BridgeTokenFile(string runId) => Scoped(runId).BridgeTokenFile;
 
-    /// <summary>所有留有狀態的場次（含已停止、尚未清掉的）。</summary>
+    /// <summary>回傳 token 檔路徑但不建立目錄，供唯讀驗證使用。</summary>
+    public string BridgeTokenFilePath(string runId) => Path.Combine(store.SessionsDirectoryPath, Checked(runId), "bridge-token");
+
+    /// <summary>所有留有狀態的場次（含已停止、尚未清掉的）。讀取路徑不建立目錄，避免並發刪除時復活空目錄。</summary>
     public IReadOnlyList<TestSession> ReadAll()
     {
         var result = new List<TestSession>();
 
         foreach (var runId in RunIds())
         {
-            var session = Sessions(runId).Read();
+            var statusFile = Path.Combine(store.SessionsDirectoryPath, runId, "test-status.json");
+            var session = Core.AtomicJson.Read<TestSession>(statusFile);
 
-            if (session.RunId is not null)
+            if (session?.RunId is not null)
             {
                 result.Add(session);
             }
@@ -66,7 +70,13 @@ public sealed partial class TestSessionRegistry(StoreDirectories store)
 
             try
             {
-                expected = File.ReadAllText(BridgeTokenFile(runId)).Trim();
+                var tokenFile = Path.Combine(store.SessionsDirectoryPath, runId, "bridge-token");
+                if (!File.Exists(tokenFile))
+                {
+                    continue;
+                }
+
+                expected = File.ReadAllText(tokenFile).Trim();
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -94,10 +104,12 @@ public sealed partial class TestSessionRegistry(StoreDirectories store)
 
         foreach (var runId in RunIds().ToList())
         {
-            var sessions = Sessions(runId);
-            var session = sessions.Read();
+            var statusFile = Path.Combine(store.SessionsDirectoryPath, runId, "test-status.json");
+            var session = Core.AtomicJson.Read<TestSession>(statusFile);
 
-            if (session.State == "stopped" && session.Links.Count == 0 && sessions.LastWriteUtc < cutoff)
+            if (session is { State: "stopped", Links.Count: 0 }
+                && File.Exists(statusFile)
+                && File.GetLastWriteTimeUtc(statusFile) < cutoff)
             {
                 Delete(runId);
             }
@@ -109,7 +121,11 @@ public sealed partial class TestSessionRegistry(StoreDirectories store)
     {
         try
         {
-            Directory.Delete(Path.Combine(store.SessionsDirectory, Checked(runId)), recursive: true);
+            var path = Path.Combine(store.SessionsDirectoryPath, Checked(runId));
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -119,17 +135,24 @@ public sealed partial class TestSessionRegistry(StoreDirectories store)
 
     private IEnumerable<string> RunIds()
     {
-        var root = Path.Combine(store.DataHome, "sessions");
+        var root = store.SessionsDirectoryPath;
 
         if (!Directory.Exists(root))
         {
             return [];
         }
 
-        return Directory.GetDirectories(root)
-            .Select(Path.GetFileName)
-            .Where(IsValidRunId)
-            .Select(name => name!);
+        try
+        {
+            return Directory.GetDirectories(root)
+                .Select(Path.GetFileName)
+                .Where(IsValidRunId)
+                .Select(name => name!);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
     }
 
     private StoreDirectories Scoped(string runId) => store.ForSession(Checked(runId));

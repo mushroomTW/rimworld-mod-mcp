@@ -16,16 +16,21 @@ public static class PathText
     public static StringComparison Comparison
         => OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
-    /// <summary>把開頭的 ~ 展開成使用者家目錄。</summary>
+    /// <summary>把開頭的 ~ 或 ~/ 展開成使用者家目錄（不動 ~temp 這類一般名稱）。</summary>
     public static string ExpandUser(string path)
     {
-        if (!path.StartsWith('~'))
+        if (path == "~")
         {
-            return path;
+            return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         }
 
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return Path.Combine(home, path.TrimStart('~').TrimStart('/', '\\'));
+        if (path.Length >= 2 && path[0] == '~' && (path[1] == '/' || path[1] == '\\'))
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return Path.Combine(home, path[2..].TrimStart('/', '\\'));
+        }
+
+        return path;
     }
 
     /// <summary>把收到的目錄路徑正規化成絕對路徑；不存在或不是目錄就拋出。</summary>
@@ -41,5 +46,20 @@ public static class PathText
         }
 
         return full;
+    }
+
+    /// <summary>檢查名稱是否為單一安全路徑段（不含目錄分隔符、.. 或非法檔名字元）。</summary>
+    public static bool IsSafePathSegment(string? value)
+        => !string.IsNullOrWhiteSpace(value)
+            && !value.Contains("..", StringComparison.Ordinal)
+            && value.IndexOfAny(['/', '\\']) < 0
+            && value.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+
+    /// <summary>檢查正規化後的子路徑是否嚴格位於指定父目錄的直接子層（防止目錄逃逸）。</summary>
+    public static bool IsDirectChildOf(string childPath, string parentDirectory)
+    {
+        var parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(parentDirectory));
+        var child = Path.TrimEndingDirectorySeparator(Path.GetFullPath(childPath));
+        return string.Equals(Path.GetDirectoryName(child), parent, Comparison);
     }
 }

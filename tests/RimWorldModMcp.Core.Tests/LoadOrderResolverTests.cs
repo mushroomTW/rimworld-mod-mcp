@@ -289,4 +289,23 @@ public sealed class LoadOrderResolverTests
 
         Assert.Equal(["ludeon.rimworld", "d.mod", "b.mod", "c.mod", "a.mod"], order.Active);
     }
+
+    /// <summary>多跳相依鏈與明確 loadAfter 形成混合循環時，應捨棄與明確規則衝突的相依排序邊而非拋錯。</summary>
+    [Test]
+    public void MultiHopMixedCycleDropsConflictingDependencyOrder()
+    {
+        ModInfo[] mods =
+        [
+            Mod("a.mod", dependencies: ["b.mod"]),
+            Mod("b.mod", dependencies: ["c.mod"]),
+            Mod("c.mod", loadAfter: ["a.mod"]),
+        ];
+
+        var order = LoadOrderResolver.Resolve(mods, mods);
+
+        Assert.True(order.DroppedDependencyOrder.Count > 0);
+        Assert.True(
+            Array.IndexOf(order.Active.ToArray(), "a.mod") < Array.IndexOf(order.Active.ToArray(), "c.mod"),
+            "明確 loadAfter 規則（c.mod 在 a.mod 之後）應被保留。");
+    }
 }

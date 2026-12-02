@@ -42,6 +42,20 @@ public sealed class TestEnvironmentPreparer(
     /// 佈置一次測試場次的隔離環境。中途失敗會先拆掉已建立的連結與 token
     /// 再重拋——呼叫端拿不到部分建立的連結清單，回滾必須發生在這裡。
     /// </summary>
+    /// <summary>
+    /// 在取得 <c>test</c> 跨行程鎖之前預先確認 Bridge 已建置。
+    /// 建置由 <see cref="BridgeBuilder"/> 自身的鎖保護，避免首次 <c>dotnet build</c> 長時間佔住 <c>test</c> 鎖。
+    /// </summary>
+    public void PrebuildBridge()
+    {
+        var bridgeSource = BridgeDirectory();
+
+        if (bridgeSource is not null)
+        {
+            _ = bridgeBuilder.Ensure(bridgeSource);
+        }
+    }
+
     public PreparedEnvironment Prepare(
         string runId,
         string modPath,
@@ -81,11 +95,13 @@ public sealed class TestEnvironmentPreparer(
             }
         }
 
+        string? saveData = null;
+
         try
         {
             CleanupOldSaveData(liveSaveData);
 
-            var saveData = Path.Combine(store.TestSaveDataDirectory, runId);
+            saveData = Path.Combine(store.TestSaveDataDirectory, runId);
             var configDirectory = Path.Combine(saveData, "Config");
             Directory.CreateDirectory(configDirectory);
 
@@ -99,9 +115,17 @@ public sealed class TestEnvironmentPreparer(
             }
             else
             {
+                ValidatePackageIdForPath(packageId);
                 testFolderName = DirectoryLink.LinkPrefix + "Test-" + packageId;
+                var testLink = Path.GetFullPath(Path.Combine(paths.ModsDir!, testFolderName));
+
+                if (!PathText.IsDirectChildOf(testLink, paths.ModsDir!))
+                {
+                    throw new ArgumentException($"Invalid packageId for test link: {packageId}", nameof(packageId));
+                }
+
                 // 另一個進行中的場次從別的路徑測同一個 packageId 時，EnsureLink 會拒絕覆寫它的連結。
-                Link(Path.Combine(paths.ModsDir!, testFolderName), modPath);
+                Link(testLink, modPath);
             }
 
             var bridgeSource = BridgeDirectory();
@@ -138,10 +162,37 @@ public sealed class TestEnvironmentPreparer(
         }
         catch
         {
-            // 佈置到一半失敗：使用者的 Mods 目錄不能留下指向工作區的孤兒連結。
+            // 佈置到一半失敗：使用者的 Mods 目錄不能留下指向工作區的孤兒連結，暫存存檔目錄也一併清理。
             RemoveLinks(createdLinks);
             DeleteBridgeToken(tokenFile);
+            if (saveData is not null)
+            {
+                TryDeleteDirectory(saveData);
+            }
             throw;
+        }
+    }
+
+    private static void ValidatePackageIdForPath(string packageId)
+    {
+        if (!PathText.IsSafePathSegment(packageId))
+        {
+            throw new ArgumentException($"Invalid packageId (must be a single safe path segment): {packageId}", nameof(packageId));
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // 清理失敗不遮蔽原本的例外。
         }
     }
 
@@ -173,17 +224,44 @@ public sealed class TestEnvironmentPreparer(
         return remaining;
     }
 
-    /// <summary>寫入一次性 bridge token；在 Unix 上限制為僅擁有者可讀寫。</summary>
+    /// <summary>寫入一次性 bridge token；在 Unix 上以 0600 原子建檔避免權限 TOCTOU 空窗。</summary>
     private static void WriteBridgeToken(string tokenFile, string token)
     {
-        File.WriteAllText(tokenFile, token, new UTF8Encoding(false));
+        var directory = Path.GetDirectoryName(tokenFile);
 
-        if (!OperatingSystem.IsWindows())
+        if (!string.IsNullOrEmpty(directory))
         {
-            // Linux 的 ~/.local/share 預設 umask 下檔案是 0644，同機其他使用者
-            // 可讀——而這個 token 授權整條 loopback 診斷通道。
-            File.SetUnixFileMode(tokenFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            Directory.CreateDirectory(directory);
+
+            if (!OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    // 不支援權限設定的檔案系統（如 FAT/WSL 掛載）略過。
+                }
+            }
         }
+
+        if (OperatingSystem.IsWindows())
+        {
+            File.WriteAllText(tokenFile, token, new UTF8Encoding(false));
+            return;
+        }
+
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.Create,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+        };
+
+        using var writer = new StreamWriter(tokenFile, new UTF8Encoding(false), options);
+        writer.Write(token);
     }
 
     /// <summary>
@@ -203,24 +281,34 @@ public sealed class TestEnvironmentPreparer(
         }
     }
 
-    /// <summary>找出 Bridge Mod 目錄：執行檔旁、repo 內，最後才用執行檔內嵌的那份。</summary>
+    /// <summary>找出 Bridge Mod 目錄：Release 單一執行檔優先用內嵌版，其次執行檔旁，最後開發模式往上找 repo 根目錄。</summary>
     private string? BridgeDirectory()
     {
+        var entry = Assembly.GetEntryAssembly();
+
+        // Release 發佈的單一執行檔已內嵌 Bridge：優先使用內嵌版，避免沿祖先目錄往上走時誤載入外部 bridge/。
+        if (EmbeddedBridge.HasResources(entry)
+            && EmbeddedBridge.Extract(entry, Path.Combine(store.CacheHome, "bridge-embedded")) is { } embedded)
+        {
+            return embedded;
+        }
+
         var candidate = Path.Combine(AppContext.BaseDirectory, "bridge");
 
-        if (Directory.Exists(candidate))
+        if (File.Exists(Path.Combine(candidate, "About", "About.xml")))
         {
             return candidate;
         }
 
-        // 開發時執行檔在 bin/Debug/net10.0 底下，往上找到 repo 根目錄。
+        // 開發時執行檔在 bin/Debug/net10.0 底下，往上找到含解決方案檔的 repo 根目錄。
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
 
         while (directory is not null)
         {
             var bridge = Path.Combine(directory.FullName, "bridge");
 
-            if (File.Exists(Path.Combine(bridge, "About", "About.xml")))
+            if (File.Exists(Path.Combine(bridge, "About", "About.xml"))
+                && File.Exists(Path.Combine(directory.FullName, "RimWorldModMcp.slnx")))
             {
                 return bridge;
             }
@@ -228,8 +316,7 @@ public sealed class TestEnvironmentPreparer(
             directory = directory.Parent;
         }
 
-        // Release 發佈的單一執行檔旁沒有 bridge/，改用內嵌在執行檔裡的那份。
-        return EmbeddedBridge.Extract(Assembly.GetEntryAssembly(), Path.Combine(store.CacheHome, "bridge-embedded"));
+        return null;
     }
 
     internal static void WriteModsConfig(string configDirectory, string? existingConfig, IReadOnlyList<string> activeMods, string? installedVersion)
@@ -321,7 +408,32 @@ public sealed class TestEnvironmentPreparer(
                 throw new InvalidOperationException($"seed_config must not overwrite ModsConfig.xml: {source}");
             }
 
-            File.Copy(source, Path.Combine(configDirectory, target), overwrite: true);
+            var destination = Path.GetFullPath(Path.Combine(configDirectory, target));
+
+            if (!PathText.IsDirectChildOf(destination, configDirectory))
+            {
+                throw new InvalidOperationException($"seed_config target escapes Config directory: {target}");
+            }
+
+            File.Copy(source, destination, overwrite: true);
+            ClearReadOnly(destination);
+        }
+    }
+
+    private static void ClearReadOnly(string path)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+
+            if (attributes.HasFlag(FileAttributes.ReadOnly))
+            {
+                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // 無法調整屬性時交由後續存取處理。
         }
     }
 
@@ -354,12 +466,13 @@ public sealed class TestEnvironmentPreparer(
                 }
 
                 // 和 RimWorld 自己的 Prefs.Save 用同一個 API，寫出的格式一致。
+                ClearReadOnly(prefs);
                 document.Save(prefs);
             }
         }
-        catch (System.Xml.XmlException)
+        catch (Exception e) when (e is System.Xml.XmlException or IOException or UnauthorizedAccessException)
         {
-            // 壞掉的 Prefs.xml 交給遊戲自己處理。
+            // 壞掉或無法寫入的 Prefs.xml 交給遊戲自己處理。
         }
     }
 
@@ -412,7 +525,10 @@ public sealed class TestEnvironmentPreparer(
 
         var folder = stem[..split];
 
-        if (otherModFolders.Any(other => string.Equals(other, folder, PathText.Comparison)))
+        // 同時支援類別名本身含底線的附屬 Mod（例如 Mod_<OtherFolder>_My_Settings.xml）。
+        if (otherModFolders.Any(other =>
+                string.Equals(other, folder, PathText.Comparison)
+                || (other.Length > 0 && stem.StartsWith(other + "_", PathText.Comparison))))
         {
             return fileName;
         }

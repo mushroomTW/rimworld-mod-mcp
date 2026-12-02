@@ -65,24 +65,24 @@ public sealed class ProcessHost : IProcessHost
             return false;
         }
 
-        // PID 重用防護：啟動時間對不上就代表原程序早已結束，這個 PID 現在
-        // 屬於別人。與 CriticalSectionLock.IsStale 用同一套判準（容忍一秒精度差）。
-        if (expectedStartUtc is not null)
-        {
-            var actual = StartTimeUtc(processId);
-
-            if (actual is not null && Math.Abs((expectedStartUtc.Value - actual.Value).TotalSeconds) > 1)
-            {
-                return false;
-            }
-        }
-
         try
         {
+            // 以同一個 Process handle 完成啟動時間驗證與 Kill，避免兩次 GetProcessById 間的 PID 重用視窗。
             using var process = Process.GetProcessById(processId);
             if (HasExited(process))
             {
                 return false;
+            }
+
+            // PID 重用防護：啟動時間對不上（或明確要求驗證卻讀不到啟動時間）時拒絕終止。
+            if (expectedStartUtc is not null)
+            {
+                var actual = process.StartTime.ToUniversalTime();
+
+                if (Math.Abs((expectedStartUtc.Value - actual).TotalSeconds) > 1)
+                {
+                    return false;
+                }
             }
 
             process.Kill(entireProcessTree: false);

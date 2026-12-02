@@ -16,18 +16,30 @@ namespace RimWorldModMcp.Server;
 internal sealed class SourceIndexResumer(
     IndexAutoRebuild autoRebuild,
     SourceIndexer indexer,
+    ModInspectionService modInspection,
     ILogger<SourceIndexResumer> logger) : IHostedService
 {
     private Task _startup = Task.CompletedTask;
+    private volatile bool _stopping;
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
         // 判斷要開資料庫（含 quick_check）並算一次指紋，重建還要幾秒，不能擋住 initialize 交握。
         _startup = Task.Run(() =>
         {
+            if (_stopping)
+            {
+                return;
+            }
+
             try
             {
                 autoRebuild.EnsureReady();
+
+                if (_stopping)
+                {
+                    indexer.Cancel();
+                }
             }
             catch (Exception e)
             {
@@ -41,17 +53,30 @@ internal sealed class SourceIndexResumer(
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        _stopping = true;
+
         // 等啟動檢查收尾，否則它可能在下面叫停之後才啟動背景索引。
         try
         {
-            await _startup.WaitAsync(cancellationToken);
+            await _startup.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             // 主機要求立刻停止：不再等，照樣叫停背景索引。
         }
 
-        // 讓進行中的批次收尾（最多等 10 秒），而不是在交易中途被行程結束切斷。
-        indexer.Cancel();
+        // 讓進行中的批次收尾，但同時尊重主機關閉的 cancellationToken，避免阻塞超過 shutdown 預算。
+        try
+        {
+            await Task.Run(() =>
+            {
+                indexer.Cancel();
+                modInspection.Cancel();
+            }, CancellationToken.None).WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // 已送出取消訊號；主機關閉逾時時直接讓程序結束。
+        }
     }
 }

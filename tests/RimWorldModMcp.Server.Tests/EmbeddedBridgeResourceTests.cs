@@ -11,11 +11,18 @@ public sealed class EmbeddedBridgeResourceTests
     [TestCase("bridge/About/About.xml")]
     [TestCase("bridge/Source/RimWorldModMcp.Bridge.csproj")]
     [TestCase("bridge/Source/BridgeMod.cs")]
+    [TestCase("bridge/Source/PlayerLogRedirect.cs")]
     [TestCase("bridge/Source/DiagnosticPayload.cs")]
     [TestCase("bridge/Source/GameStatePayload.cs")]
     public void ServerAssemblyEmbedsTheBridgeFile(string name)
     {
         Assert.Contains(name, ResourceNames());
+    }
+
+    [Test]
+    public void ServerAssemblyDoesNotEmbedBridgeReadme()
+    {
+        Assert.DoesNotContain("bridge/README.md", ResourceNames());
     }
 
     private static IEnumerable<string> ResourceNames() =>

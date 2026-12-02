@@ -93,7 +93,12 @@ public sealed class TestCycleService(
         }
 
         var token = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(24));
-        var deadline = DateTime.UtcNow + SharedLogWaitTimeout;
+
+        // Bridge 建置走自己的跨行程鎖（bridge-build），提前在 test 鎖（30 秒）之外執行，
+        // 避免首次建置耗時數分鐘時阻塞 stop_test 與其他場次。
+        environment.PrebuildBridge();
+
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
 
         // 鎖只保護「檢查其他場次 → 佈置環境 → 啟動遊戲」這段臨界區。
         // 場次開始之後由各自的狀態檔記錄——否則忘記停止的場次會把鎖
@@ -115,7 +120,7 @@ public sealed class TestCycleService(
                 blocker = blocking;
             }
 
-            if (DateTime.UtcNow >= deadline)
+            if (elapsed.Elapsed >= SharedLogWaitTimeout)
             {
                 throw new InvalidOperationException(SharedLogMessage(blocker!)
                     + " Retry run_test_cycle shortly, or stop that session with stop_test(run_id=" + blocker!.RunId + ").");
@@ -184,6 +189,9 @@ public sealed class TestCycleService(
         var tokenFile = registry.BridgeTokenFile(context.RunId);
         PreparedEnvironment? prepared = null;
         int? daemonPid = null;
+        DateTime? daemonStartUtc = null;
+        int? launchedGamePid = null;
+        DateTime? launchedGameStartUtc = null;
 
         try
         {
@@ -196,7 +204,7 @@ public sealed class TestCycleService(
             // daemon 必須在啟動遊戲之前就緒，否則最早的診斷會漏掉。
             var (daemonState, ownedPid) = daemons.Ensure();
             daemonPid = ownedPid;
-            var daemonStartUtc = ownedPid is { } dp ? processes.StartTimeUtc(dp) : null;
+            daemonStartUtc = ownedPid is { } dp ? processes.StartTimeUtc(dp) : null;
 
             var logOffset = paths.PlayerLog is not null && File.Exists(paths.PlayerLog)
                 ? new FileInfo(paths.PlayerLog).Length
@@ -229,14 +237,16 @@ public sealed class TestCycleService(
             sessions.Write(session);
 
             using var game = launcher.Launch(paths, prepared.SaveData, context.QuickTest, context.NoWindow, context.Token);
+            launchedGamePid = game.Id;
+            launchedGameStartUtc = processes.StartTimeUtc(game.Id);
 
             session = session with
             {
                 State = "running",
-                GamePid = game.Id,
+                GamePid = launchedGamePid,
                 // 記下啟動時間，stop_test 終止前比對——PID 被作業系統重用時
                 // 不做比對會殺掉一個無關的行程。
-                GameStartUtc = processes.StartTimeUtc(game.Id),
+                GameStartUtc = launchedGameStartUtc,
             };
             sessions.Write(session);
 
@@ -244,19 +254,37 @@ public sealed class TestCycleService(
         }
         catch
         {
+            // 若遊戲已啟動但寫入狀態失敗，必須先終止它再清理連結與 SaveData，避免遺留孤兒遊戲行程。
+            var gameStillAlive = false;
+
+            if (launchedGamePid is { } startedPid)
+            {
+                if (processes.Terminate(startedPid, launchedGameStartUtc))
+                {
+                    launcher.WaitForExit(startedPid, TimeSpan.FromSeconds(10));
+                }
+
+                gameStillAlive = IsProcessMatching(startedPid, launchedGameStartUtc);
+            }
+
             // Prepare 之後的失敗要把佈好的環境拆乾淨，否則使用者的 Mods 目錄
             // 會留下指向工作區的孤兒連結。只拆這次新建的：共用的連結還有別場在用。
             //（Prepare 內部的失敗由它自己回滾。）
             if (prepared is not null)
             {
-                TestEnvironmentPreparer.RemoveLinks(prepared.CreatedLinks);
+                if (!gameStillAlive)
+                {
+                    TestEnvironmentPreparer.RemoveLinks(prepared.CreatedLinks);
+                    TryDeleteSaveData(prepared.SaveData, gameStillAlive: false);
+                }
+
                 TestEnvironmentPreparer.DeleteBridgeToken(tokenFile);
             }
 
             // 自己剛啟動的 daemon 只有在沒有其他場次時才能停，否則它們的診斷會中斷。
             if (daemonPid is { } owned && live.Count == 0)
             {
-                processes.Terminate(owned);
+                processes.Terminate(owned, daemonStartUtc);
             }
 
             registry.Delete(context.RunId);
@@ -336,9 +364,9 @@ public sealed class TestCycleService(
         var runId = session.RunId!;
         var (daemonStopped, gameStopped, survivors) = TerminateProcesses(session, terminateGame, stopDaemon, executable);
 
-        // 記錄的 PID 死了不代表遊戲結束了：遊戲自己重開後換了新 PID。
+        // 記錄的 PID 死了（或被其他程序重用）不代表遊戲結束了：遊戲自己重開後換了新 PID。
         SessionGame? aliveGame = null;
-        if (session.GamePid is { } alivePid && processes.IsAlive(alivePid))
+        if (session.GamePid is { } alivePid && IsProcessMatching(alivePid, session.GameStartUtc))
         {
             aliveGame = new SessionGame(alivePid, session.GameStartUtc);
         }
@@ -452,16 +480,16 @@ public sealed class TestCycleService(
     }
 
     private bool IsOwnedByThisServer(TestSession session)
-        => session.OwnerPid == Environment.ProcessId && StartTimesMatch(session.OwnerStartUtc, _ownerStartUtc);
+        => session.OwnerPid == Environment.ProcessId
+           && DaemonBootstrapper.StartTimesMatch(session.OwnerStartUtc, _ownerStartUtc);
 
     private bool IsOwnerAlive(TestSession session)
         => session.OwnerPid is { } pid
            && processes.IsAlive(pid)
-           && StartTimesMatch(session.OwnerStartUtc, processes.StartTimeUtc(pid));
+           && DaemonBootstrapper.StartTimesMatch(session.OwnerStartUtc, processes.StartTimeUtc(pid));
 
-    /// <summary>任一邊拿不到時只比 PID；拿得到就容忍一秒的檔案往返精度差。</summary>
-    private static bool StartTimesMatch(DateTime? recorded, DateTime? actual)
-        => recorded is null || actual is null || Math.Abs((recorded.Value - actual.Value).TotalSeconds) <= 1;
+    private bool IsProcessMatching(int pid, DateTime? expectedStartUtc)
+        => processes.IsAlive(pid) && DaemonBootstrapper.StartTimesMatch(expectedStartUtc, processes.StartTimeUtc(pid));
 
     private TestModSet ResolveModSet(ModInfo mod, IReadOnlyList<string>? companionMods)
     {
@@ -532,13 +560,18 @@ public sealed class TestCycleService(
         //
         // 只有明確要求時才終止遊戲。使用者自行啟動的 RimWorld 從不在此範圍內——
         // 那個行程的 PID 根本不會被記錄。啟動時間一併比對，防 PID 重用。
+        var waitBudget = System.Diagnostics.Stopwatch.StartNew();
+        var maxWait = TimeSpan.FromSeconds(20);
+        var waitedPids = new HashSet<int>();
+
         var gameStopped = terminateGame
             && session.GamePid is { } gamePid
             && processes.Terminate(gamePid, session.GameStartUtc);
 
         if (gameStopped && session.GamePid is { } stoppedPid)
         {
-            launcher.WaitForExit(stoppedPid, TimeSpan.FromSeconds(20));
+            waitedPids.Add(stoppedPid);
+            launcher.WaitForExit(stoppedPid, maxWait);
         }
 
         IReadOnlyList<SessionGame>? survivors = null;
@@ -551,11 +584,18 @@ public sealed class TestCycleService(
             for (var pass = 0; pass < MaxRestartScans && survivors is null; pass++)
             {
                 var found = FindRestartedGames(session, executable);
-                var restarted = found.Where(game => processes.Terminate(game.Pid, game.StartUtc)).ToList();
+                var restarted = found
+                    .Where(game => !waitedPids.Contains(game.Pid) && processes.Terminate(game.Pid, game.StartUtc))
+                    .ToList();
 
                 foreach (var game in restarted)
                 {
-                    launcher.WaitForExit(game.Pid, TimeSpan.FromSeconds(20));
+                    waitedPids.Add(game.Pid);
+                    var remaining = maxWait - waitBudget.Elapsed;
+                    if (remaining > TimeSpan.Zero)
+                    {
+                        launcher.WaitForExit(game.Pid, remaining);
+                    }
                 }
 
                 gameStopped |= restarted.Count > 0;
@@ -578,8 +618,8 @@ public sealed class TestCycleService(
 
     /// <summary>進行中（或待清理）的場次，其記錄的遊戲行程或重開後的行程是否還在執行。</summary>
     private bool IsSessionGameAlive(TestSession session, string? executable)
-        => session.State is "running" or "needs_cleanup"
-           && ((session.GamePid is { } pid && processes.IsAlive(pid))
+        => session.State is "starting" or "running" or "needs_cleanup"
+           && ((session.GamePid is { } pid && IsProcessMatching(pid, session.GameStartUtc))
                || FindRestartedGames(session, executable).Count > 0);
 
     /// <summary>本場次重開後的遊戲行程，見 <see cref="GameLauncher.FindSessionGames"/>。</summary>

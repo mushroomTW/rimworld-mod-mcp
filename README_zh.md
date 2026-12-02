@@ -4,7 +4,7 @@
 [![MCP](https://img.shields.io/badge/MCP-Model_Context_Protocol-blue)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-完全在本機執行的 [Model Context Protocol](https://modelcontextprotocol.io/) server，讓 Claude Code、Codex 等 MCP client 能研究 RimWorld 的 API 與 Def、建立與建置 Mod、驗證資產，並在隔離環境中測試。
+完全在本機執行的 [Model Context Protocol](https://modelcontextprotocol.io/) server，讓 Claude Code、Codex 等 MCP client 能研究 RimWorld 的 API 與 Def、檢視已安裝的 Mod，並在隔離環境中測試。
 
 本專案的設計靈感來自 [Modmixer](https://github.com/lebek/modmixer)，但屬獨立實作：不含 Modmixer 的原始碼、不相依於 Modmixer，也不會與 Modmixer 或任何其他外部服務通訊。
 
@@ -151,7 +151,7 @@ macOS 與 Linux 改填下載檔案的絕對路徑。若從原始碼安裝為 dot
 | --- | --- |
 | `list_installed_mods` | 列出本機與 Workshop 的 Mod。用 `package_id` 過濾、`limit`／`offset` 分頁；`include_details` 才附路徑、相依與版本欄位。 |
 
-`search_source`、`find_def_usages` 與符號類工具第一次指定某個已安裝 Mod 時，會在背景反編譯並索引它。每個組件的鍵為 `mod:<packageId>:<DLL 相對路徑>`，例如 `mod:cj.rimtalk:1.7/Assemblies/RimTalk.dll`。
+`search_source` 與 `find_def_usages` 第一次帶 `package_id` 指定某個已安裝 Mod 時，會在背景反編譯並索引它（完成後 `read_symbol`、`list_symbols` 與 `read_source_file` 也能查詢該 Mod）。每個組件的鍵為 `mod:<packageId>:<DLL 相對路徑>`，例如 `mod:cj.rimtalk:1.7/Assemblies/RimTalk.dll`。
 
 工具集刻意只保留 AI coding agent 自己做不到的事：查詢遊戲與其他 Mod 的 Def 與反編譯原始碼、在隔離環境啟動遊戲測試。建檔案、用 `dotnet build` 建置、版本快照這類 agent 原生就能做的事不提供工具——版本管理請用 Git。
 
@@ -162,9 +162,9 @@ macOS 與 Linux 改填下載檔案的絕對路徑。若從原始碼安裝為 dot
 | `run_test_cycle` | 在隔離環境啟動 RimWorld 測試 Mod。遊戲內手感（時間流速、渲染顯示）這類靜態分析測不到的驗收正是它的主場。可以同時跑多個場次，各有自己的 `run_id`。 |
 | `test_status` | 目前場次的狀態：Bridge 與 daemon 是否正常，以及 `game`——Bridge 最後回報的遊戲內狀態（`program_state` Entry／MapInitializing／Playing、`map_loaded`、`tick`、`paused`、`time_speed`、`loading`、`open_windows`、`colonists`、`age_ms`）。傳 `wait_for_state=Playing` 可以一直等到地圖載入完成。 |
 | `stop_test` | 停止場次並清理，需要 `confirm: true`。 |
+| `list_test_diagnostics` | 列出收集到的錯誤與警告。輪詢時帶 `since_at`／`since_sequence`（上一次的 `latest_at`／`latest_sequence`）與 `wait_seconds` 做 long-poll，只拿新的而不是整份重讀。要完整堆疊時調高 `max_text_length`。 |
 
 `test_status`、`stop_test`、`list_test_diagnostics` 可以帶選填的 `run_id`。省略時用本 MCP server 啟動、仍在進行的唯一場次（或 server 重啟前留下的場次，再不然就是本 server 最近一次的場次）；符合的不只一個時會要求指定 `run_id`。
-| `list_test_diagnostics` | 列出收集到的錯誤與警告。輪詢時帶 `since_at`（上一次的 `latest_at`）與 `wait_seconds` 做 long-poll，只拿新的而不是整份重讀。要完整堆疊時調高 `max_text_length`。 |
 
 ## 索引的三個層次
 
@@ -176,7 +176,7 @@ macOS 與 Linux 改填下載檔案的絕對路徑。若從原始碼安裝為 dot
 | 2 | 單一成員反編譯 | 毫秒級，`read_symbol` 隨用隨算 |
 | 3 | 全組件反編譯的原始碼全文索引 | 分鐘級，背景執行 |
 
-第一層完成後，Def 搜尋、符號查詢、繼承鏈與 `read_symbol` 就全部可用；只有 `search_source` 需要等第三層。
+第一層完成後，Def 搜尋、符號查詢、繼承鏈與 `read_symbol` 就全部可用；只有 `search_source`、`read_source_file` 與 `find_def_usages` 的 C# 部分需要等第三層。
 
 ## 測試場次如何隔離
 
@@ -237,6 +237,7 @@ RimWorld 的 AI 輔助 modding 工具有好幾個，各自占據不同的位置�
 | `RIMWORLD_MOD_MCP_PLAYER_LOG` | 覆寫 `Player.log` 的位置。 |
 | `RIMWORLD_MOD_MCP_BRIDGE_PORT` | 診斷 daemon 的 loopback 埠，預設 49460。 |
 | `RIMWORLD_MOD_MCP_PERF_MARKERS` | 額外的效能標記，以 `\|` 分隔。內容含 `[perf]` 或任一額外標記的 `Log.Message` 會被收成 `performance` 診斷（用 `list_test_diagnostics(type=performance)` 查詢）。 |
+| `RIMWORLD_MOD_MCP_LOG_LEVEL` | 伺服器 stderr 日誌的最低層級（`Trace`、`Debug`、`Information`、`Warning`、`Error`、`Critical`、`None`；預設 `Warning`）。 |
 | `RIMWORLD_MANAGED_DIR` | 存放遊戲組件（`Assembly-CSharp.dll` 與 `UnityStubs.dll`）的目錄路徑。Bridge 建置與傳統 Mod 專案建置時由本工具自動注入；亦可在手動命令列建置時自行指定。 |
 
 ## 開發

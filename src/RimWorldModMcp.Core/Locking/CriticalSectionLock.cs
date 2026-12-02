@@ -84,21 +84,11 @@ public sealed class CriticalSectionLock(StoreDirectories store, IProcessHost pro
 
         while (true)
         {
+            FileStream stream;
+
             try
             {
-                using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-
-                var record = new LockRecord
-                {
-                    Token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(18)),
-                    ProcessId = Environment.ProcessId,
-                    CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    StartTimeUtc = processes.StartTimeUtc(Environment.ProcessId),
-                    Details = details?.ToDictionary(kv => kv.Key, kv => kv.Value),
-                };
-
-                JsonSerializer.Serialize(stream, record, JsonOptions);
-                return record.Token;
+                stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             }
             catch (IOException) when (File.Exists(path))
             {
@@ -123,6 +113,31 @@ public sealed class CriticalSectionLock(StoreDirectories store, IProcessHost pro
                 }
 
                 Thread.Sleep(VanishedRetryDelay);
+                continue;
+            }
+
+            try
+            {
+                using (stream)
+                {
+                    var record = new LockRecord
+                    {
+                        Token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(18)),
+                        ProcessId = Environment.ProcessId,
+                        CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        StartTimeUtc = processes.StartTimeUtc(Environment.ProcessId),
+                        Details = details?.ToDictionary(kv => kv.Key, kv => kv.Value),
+                    };
+
+                    JsonSerializer.Serialize(stream, record, JsonOptions);
+                    return record.Token;
+                }
+            }
+            catch
+            {
+                // 建檔成功但寫入失敗（如磁碟空間不足）：清掉剛建立的空鎖檔後原樣拋出，不誤報成鎖被持有。
+                TryDelete(path);
+                throw;
             }
         }
     }
@@ -208,7 +223,7 @@ public sealed class CriticalSectionLock(StoreDirectories store, IProcessHost pro
     public void Release(string name, string token)
     {
         var path = LockPath(name);
-        var existing = Read(path);
+        var (_, existing) = ReadWithRetry(path);
 
         if (existing is not null && string.Equals(existing.Token, token, StringComparison.Ordinal))
         {
@@ -291,11 +306,20 @@ public sealed class CriticalSectionLock(StoreDirectories store, IProcessHost pro
     /// <summary>內容壞掉的鎖檔要放多久才當殘骸。持有者寫入鎖紀錄只要幾毫秒，5 秒綽綽有餘。</summary>
     private static readonly TimeSpan CorruptGrace = TimeSpan.FromSeconds(5);
 
+    private static readonly DateTime MissingFileTimeUtc = DateTime.FromFileTimeUtc(0);
+
     private static bool IsPastCorruptGrace(string path)
     {
         try
         {
-            return DateTime.UtcNow - File.GetLastWriteTimeUtc(path) > CorruptGrace;
+            // File.GetLastWriteTimeUtc 在檔案不存在時會回傳 1601-01-01Z，不能直接拿來算經過時間。
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            var modified = File.GetLastWriteTimeUtc(path);
+            return modified > MissingFileTimeUtc && DateTime.UtcNow - modified > CorruptGrace;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -303,7 +327,22 @@ public sealed class CriticalSectionLock(StoreDirectories store, IProcessHost pro
         }
     }
 
-    private string LockPath(string name) => Path.Combine(store.LocksDirectory, name + ".json");
+    private string LockPath(string name)
+    {
+        if (!PathText.IsSafePathSegment(name))
+        {
+            throw new ArgumentException($"Invalid lock name: {name}", nameof(name));
+        }
+
+        var path = Path.GetFullPath(Path.Combine(store.LocksDirectory, name + ".json"));
+
+        if (!PathText.IsDirectChildOf(path, store.LocksDirectory))
+        {
+            throw new ArgumentException($"Invalid lock name: {name}", nameof(name));
+        }
+
+        return path;
+    }
 
     private enum ReadOutcome
     {
@@ -380,6 +419,8 @@ public sealed class CriticalSectionLock(StoreDirectories store, IProcessHost pro
         try
         {
             File.Move(path, graveyard);
+            // 更新 mtime，避免 SweepStaleGraveyards 看到舊殘骸的 mtime 而提早刪掉正在驗證的 graveyard。
+            File.SetLastWriteTimeUtc(graveyard, DateTime.UtcNow);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -392,6 +433,17 @@ public sealed class CriticalSectionLock(StoreDirectories store, IProcessHost pro
             var moved = Read(graveyard);
 
             if (!string.Equals(moved?.Token, expectedToken, StringComparison.Ordinal))
+            {
+                TryRestore(graveyard, path);
+                return false;
+            }
+        }
+        else
+        {
+            // 原判定為損毀鎖（expected == null）：仍須確認搬走的是損毀檔而非別人剛建好的合法活鎖。
+            var (outcome, _) = ReadClassified(graveyard);
+
+            if (outcome == ReadOutcome.Ok)
             {
                 TryRestore(graveyard, path);
                 return false;
