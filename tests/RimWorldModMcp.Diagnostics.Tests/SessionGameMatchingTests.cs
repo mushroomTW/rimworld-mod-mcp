@@ -47,12 +47,13 @@ public sealed class SessionGameMatchingTests
 
         try
         {
-            // macOS 上 fork 後到 execve 更新程序名稱前有短暫時間窗，輪詢等待程序就緒再斷言。
+            // macOS 上 /bin/sh 實際執行後的 ProcessName 可能與 "sh" 不同，且 fork/execve 需要短暫時間。
             var deadline = DateTime.UtcNow.AddSeconds(3);
             var pids = Array.Empty<int>();
             while (DateTime.UtcNow < deadline)
             {
-                pids = [.. launcher.FindSessionGames(SleeperProcess.Executable, saveData).Select(game => game.Pid)];
+                session.Refresh();
+                pids = [.. launcher.FindSessionGames(session.ProcessName, saveData).Select(game => game.Pid)];
                 if (pids.Length > 0)
                 {
                     break;
