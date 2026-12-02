@@ -13,32 +13,32 @@ public sealed class TestCycleTools(
     TestCycleService testCycle,
     TestSessionRegistry registry)
 {
-    private const string RunIdDescription = "Test session to use: the run_id returned by run_test_cycle. Omit it to use the only active session started from this server (or the one left by a restarted server, else this server's latest). Required when this server has several active sessions.";
+    private const string RunIdDescription = "Session run_id from run_test_cycle; omit if single active session, required if multiple.";
 
     // 新場次會清掉已結束場次的殘留連結，且執行的 Mod 與橋接建置可能存取外部服務。
     [McpServerTool(Name = "run_test_cycle", UseStructuredContent = true, ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = true)]
-    [Description("Launch RimWorld with the given mod in an isolated save directory; the user's saves and settings stay untouched. Build C# mods first; after launch, read errors with list_test_diagnostics. Several sessions can run at once, each with its own run_id; while another session's game is still starting, this waits up to about 40 seconds. RimWorld instances not started by run_test_cycle must be closed. Testing the same packageId from two different folders at once is refused.")]
+    [Description("Launch RimWorld with the mod in an isolated save dir (build C# mods first; close non-MCP RimWorld instances). Returns run_id; supports concurrent sessions (waits ~40s if another is starting). Read errors with list_test_diagnostics.")]
     public TestSessionResult RunTestCycle(
-        [Description("Directory of the mod to test.")]
+        [Description("Mod directory to test.")]
         string path,
-        [Description("packageIds of installed mods to enable alongside, e.g. the mod you are patching or checking compatibility with.")]
+        [Description("Installed mod packageIds to enable alongside.")]
         string[]? companion_mods = null,
-        [Description("Launch with -quicktest to skip the main menu and load a test map directly.")]
+        [Description("Use -quicktest to load a test map directly.")]
         bool quicktest = true,
-        [Description("Array of config file paths (not a folder; a bare string or directory is rejected) to copy into the isolated session's Config directory before launch, e.g. the mod's saved ModSettings. Files named Mod_<folder>_<class>.xml are renamed to match the test session's mod folder so RimWorld picks them up, unless <folder> belongs to another active mod (a companion or dependency), whose settings keep their name. ModsConfig.xml is rejected.")]
+        [Description("Config file paths (not dirs, no ModsConfig.xml) to copy to session Config. Mod_<folder>_<class>.xml auto-renames for the tested mod.")]
         string[]? seed_config = null,
-        [Description("Launch with -NoWindow (default): the game window stays hidden but the game still renders, so screenshots work (RimWorld 1.7). Crash dialogs are suppressed too; read errors with list_test_diagnostics. Pass false to show the game window.")]
+        [Description("Hide window via -NoWindow (still renders; suppresses crash dialogs).")]
         bool no_window = true,
-        [Description("Mute the game (default): volume prefs in the isolated session are set to 0, your own settings stay untouched. Needs an existing Prefs.xml; without one the game uses its default volume. Pass false to hear audio.")]
+        [Description("Zero volume in isolated Prefs.xml (needs existing Prefs.xml).")]
         bool mute = true) => ToolGuard.Run(() =>
         ToResult(testCycle.Start(path, companion_mods, quicktest, seed_config, no_window, mute), game: null));
 
     [McpServerTool(Name = "test_status", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Report a test session's state: whether the bridge and diagnostics daemon are healthy, and game (the in-game state the bridge last reported: program_state Entry/MapInitializing/Playing, map_loaded, tick, paused, loading, open_windows, age_ms). game is null until the bridge reports. Pass wait_for_state to block until program_state reaches it, e.g. wait_for_state=Playing before checking for errors.")]
+    [Description("Report session bridge/daemon health and in-game state (null until bridge connects). Use wait_for_state=Playing to block until loaded.")]
     public Task<TestSessionResult> TestStatus(
-        [Description("Long-poll until game.program_state equals this value (Entry, MapInitializing, or Playing; case-insensitive). Returns the current state when wait_seconds elapses first.")]
+        [Description("Block until game.program_state matches: Entry, MapInitializing, or Playing.")]
         string? wait_for_state = null,
-        [Description("How long wait_for_state may block, 0-50 seconds. Keep it below your client's tool-call timeout.")]
+        [Description("Max block seconds for wait_for_state (0-50).")]
         int wait_seconds = 30,
         [Description(RunIdDescription)]
         string? run_id = null,
@@ -76,11 +76,11 @@ public sealed class TestCycleTools(
         => state is not null && string.Equals(state.ProgramState, target, StringComparison.OrdinalIgnoreCase);
 
     [McpServerTool(Name = "stop_test", UseStructuredContent = true, ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
-    [Description("Stop a test session: remove its temporary links (those still used by other running sessions stay), clean up its temporary save data, and terminate the diagnostics daemon once no other session is running. Its diagnostics stay readable by run_id afterwards.")]
+    [Description("Stop a test session: clean up temporary links/save data and stop daemon if last active session. Diagnostics remain readable by run_id.")]
     public TestSessionResult StopTest(
-        [Description("Must be explicitly true to proceed.")]
+        [Description("Must be true.")]
         bool confirm = false,
-        [Description("Also terminate the game process; otherwise the user closes the game themselves.")]
+        [Description("Also kill the game process.")]
         bool terminate_game = false,
         [Description(RunIdDescription)]
         string? run_id = null) => ToolGuard.Run(() =>
@@ -95,19 +95,19 @@ public sealed class TestCycleTools(
     });
 
     [McpServerTool(Name = "list_test_diagnostics", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("List errors and warnings collected in this test session. Identical entries are merged with an occurrence count. To poll: pass the previous result's latest_at (and latest_sequence) as since_at (and since_sequence) and a wait_seconds so the call blocks until something new arrives instead of re-reading the whole list.")]
+    [Description("List deduplicated session diagnostics. Poll incrementally by passing previous latest_at/latest_sequence as since_at/since_sequence with wait_seconds > 0.")]
     public Task<ListDiagnosticsResult> ListTestDiagnostics(
-        [Description("Return only this type: error, warning, diagnostic, loaded_mods, or performance.")]
+        [Description("Filter: error, warning, diagnostic, loaded_mods, performance.")]
         string? type = null,
-        [Description("Character limit per entry, 100-20000; the default keeps the message and the top frames; raise it for the full stack trace.")]
+        [Description("Max chars per entry (100-20000; raise for full stack traces).")]
         int max_text_length = 600,
-        [Description("Maximum results, 1-500.")]
+        [Description("Max results (1-500).")]
         int limit = 50,
-        [Description("Only entries new or re-occurring after this Unix-millisecond timestamp (use latest_at from the previous call). 0 returns everything.")]
+        [Description("Unix-ms cursor (previous latest_at; 0 for all).")]
         long since_at = 0,
-        [Description("Second half of the polling cursor: the previous page's last entry sequence (use latest_sequence from the previous call). Combined with since_at it pins the exact position, so entries sharing since_at's millisecond are still returned exactly once. Use 0 when since_at is 0.")]
+        [Description("Sequence cursor paired with since_at (previous latest_sequence; 0 with since_at=0).")]
         long since_sequence = 0,
-        [Description("Long-poll: when nothing matches, keep waiting up to this many seconds (0-50) for new entries before returning. Keep it below your client's tool-call timeout.")]
+        [Description("Long-poll seconds when empty (0-50).")]
         int wait_seconds = 0,
         [Description(RunIdDescription)]
         string? run_id = null,

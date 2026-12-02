@@ -12,17 +12,17 @@ namespace RimWorldModMcp.Server.Tools;
 public sealed class ModTools(ModCatalog catalog)
 {
     [McpServerTool(Name = "list_installed_mods", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Find installed mods (local and Workshop; Core/DLC only with include_builtin): package_id matches a packageId or name fragment, so resolve a mod name here instead of paging the full list. Path, dependencies and versions only with include_details.")]
+    [Description("List/search installed mods (local and Workshop). Filter with package_id (matches ID or name); pass include_details=true for path and metadata.")]
     public ListModsResult ListInstalledMods(
-        [Description("Also list Core and installed DLCs.")]
+        [Description("Include Core and DLCs.")]
         bool include_builtin = false,
-        [Description("Filter by packageId or name substring (case-insensitive).")]
+        [Description("Case-insensitive packageId or name substring.")]
         string? package_id = null,
-        [Description("Maximum results, 1-1000.")]
+        [Description("Max results (1-1000).")]
         int limit = 50,
-        [Description("Skip the first N matches.")]
+        [Description("Skip N matches.")]
         int offset = 0,
-        [Description("Include path, dependencies, load_after, force_load_after, force_load_before, incompatible_with, and supported_versions per mod.")]
+        [Description("Include path, dependencies, load order, incompatibilities, supported_versions.")]
         bool include_details = false) => ToolGuard.Run(() =>
     {
         var mods = catalog.Installed().ToList();

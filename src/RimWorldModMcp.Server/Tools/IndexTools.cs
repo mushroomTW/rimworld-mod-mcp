@@ -48,7 +48,7 @@ public sealed class IndexTools(
     });
 
     [McpServerTool(Name = "rimworld_status", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Call first: reports RimWorld installation detection and index status. If unsupported is set, an older RimWorld is installed: tell the user this tool supports RimWorld 1.7 only and ask them to update the game; if detected=false, ask the user to set RIMWORLD_MOD_MCP_GAME_PATH; if index.busy=true another writer holds the database, so retry shortly. A stale or corrupt index is rebuilt automatically by the next query tool call, and the source full-text index then continues in the background.")]
+    [Description("Call first: RimWorld install and index status. If unsupported is set, tell user this server supports RimWorld 1.7 only and ask to update; if detected=false, ask to set RIMWORLD_MOD_MCP_GAME_PATH; if index.busy=true, retry shortly. Stale/corrupt indexes auto-rebuild on next query.")]
     public RimWorldStatusResult RimWorldStatus() => ToolGuard.Run(() =>
     {
         var paths = locator.Detect();
@@ -82,15 +82,15 @@ public sealed class IndexTools(
     });
 
     [McpServerTool(Name = "search_defs", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Search Core and DLC Defs by name, label, or description; returns summaries. Use read_def for the full XML. Installed mods' Defs are not indexed; read their XML from the mod path.")]
+    [Description("Search Core/DLC Defs by name, label, or description (summaries; use read_def for full XML). Mod Defs are unindexed; read from mod path.")]
     public SearchDefsResult SearchDefs(
-        [Description("Search term. A trailing * means prefix search, e.g. Gun*.")]
+        [Description("Search term; trailing * for prefix (e.g. Gun*).")]
         string query,
-        [Description("Restrict to a Def type, e.g. ThingDef or PawnKindDef. Omit for any type.")]
+        [Description("Def type filter (e.g. ThingDef).")]
         string? def_type = null,
-        [Description("Maximum results, 1-200.")]
+        [Description("Max results (1-200).")]
         int limit = 25,
-        [Description("Include truncated XML content.")]
+        [Description("Include truncated XML.")]
         bool include_xml = false) => Query(() =>
     {
         using var connection = database.Open();
@@ -108,11 +108,11 @@ public sealed class IndexTools(
     [McpServerTool(Name = "read_def", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description("Read the full XML of a single Def.")]
     public ReadDefResult ReadDef(
-        [Description("The defName, or the Name attribute of an abstract Def.")]
+        [Description("defName or abstract Def Name attribute.")]
         string def_name,
-        [Description("Restrict to a Def type. Omit for any type.")]
+        [Description("Def type filter.")]
         string? def_type = null,
-        [Description("Byte limit for the XML content, 1024-262144.")]
+        [Description("Max XML bytes (1024-262144).")]
         int max_bytes = 65536) => Query(() =>
     {
         using var connection = database.Open();
@@ -126,17 +126,17 @@ public sealed class IndexTools(
     });
 
     [McpServerTool(Name = "read_symbol", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Look up a C# symbol in the game or an indexed mod: signature, full inheritance chain, and implemented interfaces, optionally with decompiled source. Exact name matches only whenever any exist (partial_count tells how many substring matches were skipped); substring matches otherwise. On zero hits, suggestions lists similar names. For the whole decompiled file use read_source_file.")]
+    [Description("Look up a game or indexed-mod C# symbol (signature, base chain, interfaces, optional decompiled body). Prefers exact name matches over substring; zero hits return suggestions. Use read_source_file for whole files.")]
     public ReadSymbolResult ReadSymbol(
-        [Description("Short name or full name, e.g. ThingDef or Verse.ThingDef; a fragment such as ThingDefO matches by substring.")]
+        [Description("Short/full name or substring (e.g. ThingDef, Verse.ThingDef).")]
         string name,
         [Description("Include decompiled source.")]
         bool include_body = false,
-        [Description("Byte limit for the source excerpt, 256-262144.")]
+        [Description("Max body bytes (256-262144).")]
         int max_bytes = 4096,
-        [Description("Maximum results, 1-100.")]
+        [Description("Max results (1-100).")]
         int limit = 10,
-        [Description("Substring of the assembly key to restrict results, e.g. Assembly-CSharp, mod:cj.rimtalk, or 1.7/ to pick one version of a multi-version mod.")]
+        [Description("Assembly key substring (e.g. Assembly-CSharp, mod:<pkg>, 1.7/).")]
         string? assembly = null) => Query(() =>
     {
         using var connection = database.Open();
@@ -251,15 +251,15 @@ public sealed class IndexTools(
     }
 
     [McpServerTool(Name = "list_symbols", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Browse the symbol tree without knowing a name: a namespace lists its top-level types and child namespaces; a type lists its members and nested types. With assembly=mod:<packageId> and an empty parent it lists an indexed mod's namespaces.")]
+    [Description("Browse symbol tree: namespace -> types and child namespaces; type -> members and nested types. Empty parent + assembly=mod:<pkg> lists mod namespaces.")]
     public ListSymbolsResult ListSymbols(
-        [Description("A namespace (e.g. Verse.AI) or a type's full name (e.g. Verse.ThingDef). Empty string lists the root namespaces.")]
+        [Description("Namespace (Verse.AI), type FQN (Verse.ThingDef), or \"\" for root namespaces.")]
         string parent = "",
-        [Description("Restrict to a symbol kind: Class, Struct, Interface, Enum, Delegate, Method, Constructor, Property, Field, or Event. Omit for all.")]
+        [Description("Kind filter: Class, Struct, Interface, Enum, Delegate, Method, Constructor, Property, Field, Event.")]
         string? kind = null,
-        [Description("Substring of the assembly key to restrict results, e.g. mod:cj.rimtalk or 1.7/.")]
+        [Description("Assembly key substring (e.g. mod:<pkg>, 1.7/).")]
         string? assembly = null,
-        [Description("Maximum results, 1-500.")]
+        [Description("Max results (1-500).")]
         int limit = 100) => Query(() =>
         {
             string? kindName = null;
@@ -304,15 +304,15 @@ public sealed class IndexTools(
         });
 
     [McpServerTool(Name = "read_source_file", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Read a decompiled source file (game or installed mod) one page at a time, by the assembly and file values returned from search_source or list_symbols. A page is max_bytes (16 KB by default, about 400 lines); truncated=true means more follows, so page with start_line = previous end_line + 1.")]
+    [Description("Read a decompiled source file (game or mod) by assembly and file from search_source/list_symbols. If truncated=true, continue at start_line = end_line + 1.")]
     public ReadSourceFileResult ReadSourceFile(
-        [Description("Assembly key exactly as returned by a search, e.g. Assembly-CSharp or mod:cj.rimtalk:1.7/Assemblies/RimTalk.dll.")]
+        [Description("Exact assembly key from search (e.g. Assembly-CSharp, mod:<pkg>:<dll>).")]
         string assembly,
-        [Description("File path exactly as returned by a search, e.g. Verse/ThingDef.cs.")]
+        [Description("Exact file path from search (e.g. Verse/ThingDef.cs).")]
         string file,
-        [Description("First line to return, 1-based.")]
+        [Description("1-based start line.")]
         int start_line = 1,
-        [Description("Byte limit for the excerpt, 1024-262144.")]
+        [Description("Max bytes (1024-262144).")]
         int max_bytes = 16384) => Query(() =>
     {
         using var connection = database.Open();
@@ -339,17 +339,17 @@ public sealed class IndexTools(
 
     // Mod 搜尋按需寫入索引並清除過期組件；快取有效時重複搜尋不再觸發索引。
     [McpServerTool(Name = "search_source", UseStructuredContent = true, ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
-    [Description("Regex search (.NET syntax, case-insensitive) over decompiled source: the game by default, or one installed mod with package_id (e.g. pattern=HarmonyPatch lists its patches). Simple literals work best (e.g. CurTimeSpeed); a|b matches either branch. indexing=true means the index is building in the background; retry in a while. budget_exceeded=true means the search ran out of time with candidate files left unscanned, so the result is incomplete — narrow it with file_pattern and run it again. Read a hit with read_source_file.")]
+    [Description("Regex search over decompiled source (game by default, or one mod via package_id). Simple literals are fastest. If indexing=true, retry shortly; if budget_exceeded=true, narrow with file_pattern and retry. Use read_source_file for full context.")]
     public SearchSourceResult SearchSource(
-        [Description("Regular expression (.NET syntax), always case-insensitive.")]
+        [Description(".NET regex (case-insensitive).")]
         string pattern,
-        [Description("packageId of an installed mod to search instead of the game. First use starts decompiling in the background.")]
+        [Description("Installed mod packageId to search instead of game (triggers background decompile on first use).")]
         string? package_id = null,
-        [Description("Game only: restrict to a file path pattern, e.g. RimWorld/*.cs.")]
+        [Description("Game only: file glob (e.g. RimWorld/*.cs).")]
         string? file_pattern = null,
-        [Description("Mod only: substring of the assembly key, e.g. 1.7/ to search one version of a multi-version mod.")]
+        [Description("Mod only: assembly key substring (e.g. 1.7/).")]
         string? assembly = null,
-        [Description("Maximum results, 1-800.")]
+        [Description("Max results (1-800).")]
         int limit = 50) => Query(() =>
     {
         var effectiveLimit = Math.Clamp(limit, 1, 800);
@@ -423,15 +423,15 @@ public sealed class IndexTools(
 
     // 指定 Mod 時與 search_source 相同：首次查詢會在背景反編譯並寫入索引。
     [McpServerTool(Name = "find_def_usages", UseStructuredContent = true, ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
-    [Description("Find where a Def is referenced, in the game by default or in one installed mod with package_id: Def XML cross-references (def_xml) and C# code using XxxDefOf.<defName> (csharp; for the game also the DefOf field declaration). The C# part searches decompiled source: indexing=true means that index is still building, so retry in a while.")]
+    [Description("Find Def references in game (default) or one mod (package_id): Def XML (def_xml) and C# XxxDefOf.<defName> (csharp). If indexing=true, C# index is still building; retry.")]
     public FindDefUsagesResult FindDefUsages(
-        [Description("The defName to look up (case-sensitive).")]
+        [Description("Case-sensitive defName.")]
         string def_name,
-        [Description("packageId of an installed mod to search instead of the game: its Def XML (scanned on demand) and its decompiled C#. First use starts decompiling in the background.")]
+        [Description("Mod packageId to search instead of game (XML scanned on demand; C# decompiles in background).")]
         string? package_id = null,
-        [Description("Restrict to a source kind: def_xml or csharp. Omit for both.")]
+        [Description("Filter: def_xml or csharp.")]
         string? source_kind = null,
-        [Description("Maximum results per source kind, 1-500.")]
+        [Description("Max results per kind (1-500).")]
         int limit = 100) => Query(() =>
     {
         var kind = ToolGuard.OneOf(source_kind, nameof(source_kind), "def_xml", "csharp");
