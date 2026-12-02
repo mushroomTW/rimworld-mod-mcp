@@ -196,21 +196,22 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
     /// 取得跨行程鎖後執行；另一個行程正在建時直接收手，不記成錯誤——
     /// 那邊建完的結果大家共用，之後的檢查看到 source_indexed=true 就不會再啟動。
     /// </summary>
-    private SourceIndexProgress RunExclusive(CancellationToken cancellationToken)
+    private void RunExclusive(CancellationToken cancellationToken)
     {
         if (locks is null)
         {
-            return Run(cancellationToken);
+            Run(cancellationToken);
+            return;
         }
 
         try
         {
             using var _ = locks.Hold(LockName, new Dictionary<string, string> { ["operation"] = "source_index" });
-            return Run(cancellationToken);
+            Run(cancellationToken);
         }
         catch (LockHeldException)
         {
-            return Report(new SourceIndexProgress(false, false, 0, 0, null));
+            Report(new SourceIndexProgress(false, false, 0, 0, null));
         }
     }
 
@@ -261,17 +262,7 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
             // 型別層級略過數一律寫入 meta 以便可觀察（F12）；個別型別失敗不影響整體完成判定。
             // F12：有組件反編譯失敗時不可標完成，否則壞 DLL 被永久當成成功快取；
             // 明確區分完成與部分完成，失敗原因寫入 meta 以便可觀察。
-            string? failureMessage = null;
-
-            if (context.Failures.Count > 0)
-            {
-                failureMessage = $"Some assemblies could not be decompiled and were skipped: {string.Join("; ", context.Failures)}";
-
-                if (context.SkippedTypes > 0)
-                {
-                    failureMessage += $" ({context.SkippedTypes} types skipped during decompilation)";
-                }
-            }
+            var failureMessage = BuildFailureMessage(context);
 
             var committed = CommitIfCurrent(connection, generation, c =>
             {
@@ -316,6 +307,19 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
             PersistError(generation, e.Message);
             return Report(new SourceIndexProgress(false, false, context?.Indexed ?? 0, stopwatch.ElapsedMilliseconds, e.Message));
         }
+    }
+
+    private static string? BuildFailureMessage(IndexingContext context)
+    {
+        if (context.Failures.Count == 0)
+        {
+            return null;
+        }
+
+        var message = $"Some assemblies could not be decompiled and were skipped: {string.Join("; ", context.Failures)}";
+        return context.SkippedTypes > 0
+            ? $"{message} ({context.SkippedTypes} types skipped during decompilation)"
+            : message;
     }
 
     private sealed class IndexingContext(

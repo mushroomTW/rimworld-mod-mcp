@@ -129,7 +129,7 @@ public sealed class DaemonListener(
                 }
 
                 // 超過同時連線上限時立即拒收關閉，避免無上限堆積 socket 與 async state machine。
-                if (!throttle.Wait(0))
+                if (!await throttle.WaitAsync(0, CancellationToken.None).ConfigureAwait(false))
                 {
                     client.Dispose();
                     continue;
@@ -232,9 +232,9 @@ public sealed class DaemonListener(
 
             if (read == 0)
             {
-                if (!oversized && line.Length > 0)
+                if (TryFlushRemainingLine(line, oversized) is { } tail)
                 {
-                    yield return Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimEnd('\r');
+                    yield return tail;
                 }
 
                 break;
@@ -249,12 +249,15 @@ public sealed class DaemonListener(
                     continue;
                 }
 
-                var chunkLength = i - start;
+                var completedLine = await TryCompleteLineAsync(
+                    line,
+                    buffer.AsMemory(start, i - start),
+                    oversized,
+                    cancellationToken).ConfigureAwait(false);
 
-                if (!oversized && line.Length + chunkLength <= MaxLineBytes)
+                if (completedLine is not null)
                 {
-                    await line.WriteAsync(buffer.AsMemory(start, chunkLength), cancellationToken).ConfigureAwait(false);
-                    yield return Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimEnd('\r');
+                    yield return completedLine;
                 }
 
                 line.SetLength(0);
@@ -262,18 +265,42 @@ public sealed class DaemonListener(
                 start = i + 1;
             }
 
-            if (!oversized)
-            {
-                oversized = await AppendTrailingChunkAsync(line, buffer.AsMemory(start, read - start), cancellationToken).ConfigureAwait(false);
-            }
+            oversized = await AppendTrailingChunkAsync(
+                line, buffer.AsMemory(start, read - start), oversized, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    private static string? TryFlushRemainingLine(MemoryStream line, bool oversized)
+        => !oversized && line.Length > 0
+            ? Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimEnd('\r')
+            : null;
+
+    private static async ValueTask<string?> TryCompleteLineAsync(
+        MemoryStream line,
+        ReadOnlyMemory<byte> chunk,
+        bool oversized,
+        CancellationToken cancellationToken)
+    {
+        if (oversized || line.Length + chunk.Length > MaxLineBytes)
+        {
+            return null;
+        }
+
+        await line.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+        return Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimEnd('\r');
     }
 
     private static async ValueTask<bool> AppendTrailingChunkAsync(
         MemoryStream line,
         ReadOnlyMemory<byte> chunk,
+        bool oversized,
         CancellationToken cancellationToken)
     {
+        if (oversized)
+        {
+            return true;
+        }
+
         if (line.Length + chunk.Length > MaxLineBytes)
         {
             // 超長行整行作廢，直到下一個換行為止。

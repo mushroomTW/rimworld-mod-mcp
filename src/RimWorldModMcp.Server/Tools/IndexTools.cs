@@ -18,6 +18,7 @@ namespace RimWorldModMcp.Server.Tools;
 
 /// <summary>Tools for researching RimWorld Defs and the C# API.</summary>
 [McpServerToolType]
+#pragma warning disable S107 // DI 建構子注入多個索引與查詢服務
 public sealed class IndexTools(
     RimWorldLocator locator,
     IndexDatabase database,
@@ -27,6 +28,7 @@ public sealed class IndexTools(
     ModCatalog catalog,
     ModInspectionService inspection,
     IndexAutoRebuild autoRebuild)
+#pragma warning restore S107
 {
     /// <summary>
     /// 查詢工具共用的外框：先確認索引可用（必要時自動重建）；查詢途中撞上損毀時，
@@ -185,55 +187,57 @@ public sealed class IndexTools(
 
         foreach (var hit in hits)
         {
-            string? body = null;
-            bool? truncated = null;
-            string? note = null;
-
-            if (totalBodyBytes >= MaxTotalBodyBytes)
-            {
-                note = "Response body budget reached; narrow the query or read remaining symbols individually.";
-                results.Add(ToSummary(hit) with { BodyNote = note });
-                continue;
-            }
-
-            // 優先用索引裡記錄的實際組件路徑——Mod 組件的 assembly 欄位是
-            // mod:pkg:<DLL 相對路徑> 形式的索引鍵，拼 Managed\<key>.dll 出來的
-            // 根本不是合法路徑。
-            var assemblyPath = hit.AssemblyPath
-                ?? (managed is not null ? Path.Combine(managed, hit.Assembly + ".dll") : null);
-
-            if (assemblyPath is not null && File.Exists(assemblyPath))
-            {
-                var source = decompiler.DecompileMember(assemblyPath, hit.MetadataToken);
-
-                if (source is null)
-                {
-                    // 沿用原行為：反編譯失敗不附 body。
-                }
-                else if (!BodyMatchesSymbol(source, hit))
-                {
-                    // 組件在索引建立後被更新時，索引記的 metadata token 會對到別的成員；
-                    // 與其回傳相鄰成員的程式碼誤導呼叫端，不如明講索引過期。
-                    // 遊戲組件由自動重建處理（讓下一次查詢立刻重新檢查）；Mod 組件只有 search_source 會重新索引。
-                    note = StaleBodyNote(hit.Assembly);
-                    if (!hit.Assembly.StartsWith("mod:", StringComparison.Ordinal))
-                    {
-                        autoRebuild.Invalidate();
-                    }
-                }
-                else
-                {
-                    var remaining = Math.Max(256, MaxTotalBodyBytes - totalBodyBytes);
-                    body = Utf8Text.Truncate(source, Math.Min(perHitLimit, remaining), out var wasTruncated);
-                    truncated = wasTruncated;
-                    totalBodyBytes += System.Text.Encoding.UTF8.GetByteCount(body);
-                }
-            }
-
-            results.Add(ToSummary(hit) with { Body = body, BodyTruncated = truncated, BodyNote = note });
+            results.Add(AttachSingleBody(hit, managed, perHitLimit, ref totalBodyBytes));
         }
 
         return results;
+    }
+
+    private SymbolSummary AttachSingleBody(SymbolHit hit, string? managed, int perHitLimit, ref int totalBodyBytes)
+    {
+        if (totalBodyBytes >= MaxTotalBodyBytes)
+        {
+            return ToSummary(hit) with
+            {
+                BodyNote = "Response body budget reached; narrow the query or read remaining symbols individually.",
+            };
+        }
+
+        // 優先用索引裡記錄的實際組件路徑——Mod 組件的 assembly 欄位是
+        // mod:pkg:<DLL 相對路徑> 形式的索引鍵，拼 Managed\<key>.dll 出來的
+        // 根本不是合法路徑。
+        var assemblyPath = hit.AssemblyPath
+            ?? (managed is not null ? Path.Combine(managed, hit.Assembly + ".dll") : null);
+
+        if (assemblyPath is null || !File.Exists(assemblyPath))
+        {
+            return ToSummary(hit);
+        }
+
+        var source = decompiler.DecompileMember(assemblyPath, hit.MetadataToken);
+        if (source is null)
+        {
+            // 沿用原行為：反編譯失敗不附 body。
+            return ToSummary(hit);
+        }
+
+        if (!BodyMatchesSymbol(source, hit))
+        {
+            // 組件在索引建立後被更新時，索引記的 metadata token 會對到別的成員；
+            // 與其回傳相鄰成員的程式碼誤導呼叫端，不如明講索引過期。
+            // 遊戲組件由自動重建處理（讓下一次查詢立刻重新檢查）；Mod 組件只有 search_source 會重新索引。
+            if (!hit.Assembly.StartsWith("mod:", StringComparison.Ordinal))
+            {
+                autoRebuild.Invalidate();
+            }
+
+            return ToSummary(hit) with { BodyNote = StaleBodyNote(hit.Assembly) };
+        }
+
+        var remaining = Math.Max(256, MaxTotalBodyBytes - totalBodyBytes);
+        var body = Utf8Text.Truncate(source, Math.Min(perHitLimit, remaining), out var wasTruncated);
+        totalBodyBytes += System.Text.Encoding.UTF8.GetByteCount(body);
+        return ToSummary(hit) with { Body = body, BodyTruncated = wasTruncated };
     }
 
     /// <summary>反編譯結果與索引對不上時的提示。Mod 組件鍵是 mod:＜packageId＞:＜DLL 相對路徑＞。</summary>
@@ -454,6 +458,9 @@ public sealed class IndexTools(
         })]);
     }
 
+    private const string SourceKindDefXml = "def_xml";
+    private const string SourceKindCSharp = "csharp";
+
     // 指定 Mod 時與 search_source 相同：首次查詢會在背景反編譯並寫入索引。
     [McpServerTool(Name = "find_def_usages", UseStructuredContent = true, ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
     [Description("Find Def references in game (default) or one mod (package_id): Def XML (def_xml) and C# XxxDefOf.<defName> (csharp). If indexing=true, C# index is still building; retry.")]
@@ -470,83 +477,19 @@ public sealed class IndexTools(
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(def_name);
 
-        var kind = ToolGuard.OneOf(source_kind, nameof(source_kind), "def_xml", "csharp");
+        var kind = ToolGuard.OneOf(source_kind, nameof(source_kind), SourceKindDefXml, SourceKindCSharp);
         var effectiveLimit = Math.Clamp(limit, 1, 500);
         var mod = string.IsNullOrWhiteSpace(package_id) ? null : catalog.Find(package_id);
         var usages = new List<(string FilePath, string SourceKind, string? Assembly, DefUsageHit Hit)>();
-        var limitReached = false;
-
-        if (mod is null)
-        {
-            // 遊戲本體：索引裡的 XML 交叉引用與 DefOf 欄位宣告（存成 game_source）。
-            using var connection = database.Open();
-
-            if (kind is null or "def_xml")
-            {
-                var xmlStored = DefReferenceRepository.Find(connection, def_name, "def_xml", effectiveLimit);
-                limitReached |= xmlStored.Count >= effectiveLimit;
-                usages.AddRange(xmlStored.Select(u => (
-                    u.FilePath,
-                    "def_xml",
-                    (string?)null,
-                    new DefUsageHit { Line = u.Line, Context = u.Context, Confidence = u.Confidence == "exact" ? null : u.Confidence })));
-            }
-
-            if (kind is null or "csharp")
-            {
-                var csStored = DefReferenceRepository.Find(connection, def_name, "game_source", effectiveLimit);
-                limitReached |= csStored.Count >= effectiveLimit;
-                usages.AddRange(csStored.Select(u => (
-                    u.FilePath,
-                    "csharp",
-                    (string?)null,
-                    new DefUsageHit { Line = u.Line, Context = u.Context, Confidence = u.Confidence == "exact" ? null : u.Confidence })));
-            }
-        }
-        else if (kind is null or "def_xml")
-        {
-            var modXml = DefReferenceAnalyzer.FindInModXml(mod.Path, def_name, effectiveLimit);
-            limitReached |= modXml.Count >= effectiveLimit;
-            usages.AddRange(modXml.Select(c => (
-                c.FilePath,
-                "def_xml",
-                (string?)null,
-                new DefUsageHit { Line = c.Line, Context = c.Context })));
-        }
+        var limitReached = CollectStoredOrModDefUsages(def_name, mod, kind, effectiveLimit, usages);
 
         CodeSearchStatus? code = null;
 
-        if (kind is null or "csharp")
+        if (kind is null or SourceKindCSharp)
         {
-            var pattern = DefReferenceAnalyzer.DefOfUsagePattern(def_name);
-            IReadOnlyList<SourceHit> hits;
-
-            if (mod is not null)
-            {
-                var result = inspection.TrySearchSource(mod.PackageId, mod.Path, pattern, effectiveLimit);
-                hits = result.Hits;
-                code = new CodeSearchStatus(result.SourceIndexed, result.Indexing, result.Error, result.IncompleteReason);
-            }
-            else
-            {
-                using var connection = database.Open();
-                var search = SourceQueryService.Search(connection, pattern, null, effectiveLimit, cancellationToken: cancellationToken);
-                var progress = sourceIndexer.Progress;
-                hits = search.Hits;
-                code = new CodeSearchStatus(
-                    IndexMetaRepository.Get(connection, "source_indexed") == "true",
-                    progress.Running,
-                    progress.Error,
-                    search.IncompleteReason);
-            }
-
-            limitReached |= hits.Count >= effectiveLimit;
-
-            // 原始碼搜尋不分大小寫；C# 的 DefOf 欄位名區分大小寫，這裡再精確比對一次。
-            // 被截斷的長行看不到完整內容，比對不了，就保留 regex 的命中。
-            usages.AddRange(hits
-                .Where(h => h.Text.Length >= SourceQueryService.MaxLineLength || DefReferenceAnalyzer.IsDefOfUsage(h.Text, def_name))
-                .Select(h => (h.File, "csharp", (string?)h.Assembly, new DefUsageHit { Line = h.Line, Context = h.Text.Trim() })));
+            var (csLimitReached, csStatus) = CollectCSharpDefUsages(def_name, mod, effectiveLimit, usages, cancellationToken);
+            limitReached |= csLimitReached;
+            code = csStatus;
         }
 
         var csharpAssemblies = usages.Where(u => u.Assembly is not null).Select(u => u.Assembly!).Distinct().ToList();
@@ -573,6 +516,111 @@ public sealed class IndexTools(
             IncompleteReason = code?.IncompleteReason,
         };
     });
+
+    private bool CollectStoredOrModDefUsages(
+        string defName,
+        ModInfo? mod,
+        string? kind,
+        int effectiveLimit,
+        List<(string FilePath, string SourceKind, string? Assembly, DefUsageHit Hit)> usages)
+    {
+        if (mod is null)
+        {
+            return CollectGameDefUsages(defName, kind, effectiveLimit, usages);
+        }
+
+        if (kind is not (null or SourceKindDefXml))
+        {
+            return false;
+        }
+
+        var modXml = DefReferenceAnalyzer.FindInModXml(mod.Path, defName, effectiveLimit);
+        usages.AddRange(modXml.Select(c => (
+            c.FilePath,
+            SourceKindDefXml,
+            (string?)null,
+            new DefUsageHit { Line = c.Line, Context = c.Context })));
+        return modXml.Count >= effectiveLimit;
+    }
+
+    private bool CollectGameDefUsages(
+        string defName,
+        string? kind,
+        int effectiveLimit,
+        List<(string FilePath, string SourceKind, string? Assembly, DefUsageHit Hit)> usages)
+    {
+        // 遊戲本體：索引裡的 XML 交叉引用與 DefOf 欄位宣告（存成 game_source）。
+        using var connection = database.Open();
+        var limitReached = false;
+
+        if (kind is null or SourceKindDefXml)
+        {
+            limitReached |= AppendStoredDefUsages(connection, defName, SourceKindDefXml, SourceKindDefXml, effectiveLimit, usages);
+        }
+
+        if (kind is null or SourceKindCSharp)
+        {
+            limitReached |= AppendStoredDefUsages(connection, defName, "game_source", SourceKindCSharp, effectiveLimit, usages);
+        }
+
+        return limitReached;
+    }
+
+    private static bool AppendStoredDefUsages(
+        Microsoft.Data.Sqlite.SqliteConnection connection,
+        string defName,
+        string storedKind,
+        string outputKind,
+        int effectiveLimit,
+        List<(string FilePath, string SourceKind, string? Assembly, DefUsageHit Hit)> usages)
+    {
+        var stored = DefReferenceRepository.Find(connection, defName, storedKind, effectiveLimit);
+        usages.AddRange(stored.Select(u => (
+            u.FilePath,
+            outputKind,
+            (string?)null,
+            new DefUsageHit { Line = u.Line, Context = u.Context, Confidence = u.Confidence == "exact" ? null : u.Confidence })));
+        return stored.Count >= effectiveLimit;
+    }
+
+    private (bool LimitReached, CodeSearchStatus Code) CollectCSharpDefUsages(
+        string defName,
+        ModInfo? mod,
+        int effectiveLimit,
+        List<(string FilePath, string SourceKind, string? Assembly, DefUsageHit Hit)> usages,
+        CancellationToken cancellationToken)
+    {
+        var pattern = DefReferenceAnalyzer.DefOfUsagePattern(defName);
+        IReadOnlyList<SourceHit> hits;
+        CodeSearchStatus code;
+
+        if (mod is not null)
+        {
+            var result = inspection.TrySearchSource(mod.PackageId, mod.Path, pattern, effectiveLimit);
+            hits = result.Hits;
+            code = new CodeSearchStatus(result.SourceIndexed, result.Indexing, result.Error, result.IncompleteReason);
+        }
+        else
+        {
+            using var connection = database.Open();
+            var search = SourceQueryService.Search(connection, pattern, null, effectiveLimit, cancellationToken: cancellationToken);
+            var progress = sourceIndexer.Progress;
+            hits = search.Hits;
+            code = new CodeSearchStatus(
+                IndexMetaRepository.Get(connection, "source_indexed") == "true",
+                progress.Running,
+                progress.Error,
+                search.IncompleteReason);
+        }
+
+        // 原始碼搜尋不分大小寫；C# 的 DefOf 欄位名區分大小寫，這裡再精確比對一次。
+        // 被截斷的長行看不到完整內容，比對不了，就保留 regex 的命中。
+        usages.AddRange(hits
+            .Where(h => h.Text.Length >= SourceQueryService.MaxLineLength || DefReferenceAnalyzer.IsDefOfUsage(h.Text, defName))
+            .Select(h => (h.File, SourceKindCSharp, (string?)h.Assembly, new DefUsageHit { Line = h.Line, Context = h.Text.Trim() })));
+
+        return (hits.Count >= effectiveLimit, code);
+    }
 
     /// <summary>find_def_usages 的 C# 部分：原始碼索引的狀態，讓呼叫端分得出「沒有引用」與「還沒建好」。</summary>
     private sealed record CodeSearchStatus(bool SourceIndexed, bool Indexing, string? Error, string? IncompleteReason);

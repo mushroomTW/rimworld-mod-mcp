@@ -65,7 +65,7 @@ public static class AtomicJson
 
     private static void MoveWithRetry(string source, string destination)
     {
-        for (var attempt = 0; ; attempt++)
+        for (var attempt = 0; attempt < MaxTransientRetries; attempt++)
         {
             try
             {

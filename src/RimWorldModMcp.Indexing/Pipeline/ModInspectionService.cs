@@ -73,7 +73,7 @@ public sealed class ModInspectionService(
     /// </summary>
     private readonly ConcurrentDictionary<string, IndexFailure> _indexErrors = new(StringComparer.OrdinalIgnoreCase);
 
-    private sealed record IndexFailure(string Message, string Stamps);
+    private sealed record IndexFailure(string Message, string AssemblyStamps);
 
     private static string Stamps(IReadOnlyList<string> assemblies) => string.Join('|', assemblies.Select(MemberDecompiler.Stamp));
 
@@ -218,7 +218,7 @@ public sealed class ModInspectionService(
             {
                 // 上一次已經失敗而組件沒變：不自動重跑數分鐘的反編譯，否則 agent 每次輪詢都
                 // 觸發一次必定失敗的工作。組件變了才重試。
-                if (failure.Stamps == Stamps(assemblies))
+                if (failure.AssemblyStamps == Stamps(assemblies))
                 {
                     return new ModSearchResult([], SourceIndexed: false, Indexing: false, Error: failure.Message);
                 }
@@ -234,7 +234,8 @@ public sealed class ModInspectionService(
         using var connection = database.Open();
         var search = SourceQueryService.Search(
             connection, pattern, null, limit,
-            assemblyLike: AssemblyLike(packageId, assemblyFilter));
+            assemblyLike: AssemblyLike(packageId, assemblyFilter),
+            cancellationToken: _shutdown.Token);
 
         return new ModSearchResult(
             search.Hits,
@@ -287,7 +288,7 @@ public sealed class ModInspectionService(
         // 用 Lazy 把 Task.Run 延後到條目插入之後：直接在 valueFactory 裡 Task.Run 的話，
         // 極快的工作可能在 GetOrAdd 插入前就跑完 finally 的 TryRemove（此時無條目、
         // no-op），之後插入的已完成 Task 就永遠留在字典裡，Mod 更新後再也不會重索引。
-        var work = _indexing.GetOrAdd(packageId, key => new Lazy<Task>(() => Task.Run(() => RunIndexingTask(key, modPath))));
+        var work = _indexing.GetOrAdd(packageId, key => new Lazy<Task>(() => Task.Run(() => RunIndexingTask(key, modPath), _shutdown.Token)));
 
         _ = work.Value;
         return true;

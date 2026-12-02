@@ -22,6 +22,19 @@ public sealed record SeedConfigFiles(
     IReadOnlyList<string> Files,
     IReadOnlyCollection<string> OtherModFolders);
 
+/// <summary>佈置測試場次隔離環境的請求參數。</summary>
+public sealed record PrepareEnvironmentRequest(
+    string RunId,
+    string ModPath,
+    string PackageId,
+    RimWorldPaths Paths,
+    IReadOnlyList<string> OrderedActiveMods,
+    string Token,
+    string TokenFile,
+    SeedConfigFiles SeedConfig,
+    IReadOnlyCollection<string> LiveSaveData,
+    bool Mute = true);
+
 /// <summary>
 /// 隔離環境的準備與清理：暫存存檔目錄、Mods 目錄下的臨時連結、
 /// 自產的 ModsConfig.xml、Prefs 複製、Bridge 建置與連結、bridge token。
@@ -56,17 +69,7 @@ public sealed class TestEnvironmentPreparer(
         }
     }
 
-    public PreparedEnvironment Prepare(
-        string runId,
-        string modPath,
-        string packageId,
-        RimWorldPaths paths,
-        IReadOnlyList<string> orderedActiveMods,
-        string token,
-        string tokenFile,
-        SeedConfigFiles seedConfig,
-        IReadOnlyCollection<string> liveSaveData,
-        bool mute = true)
+    public PreparedEnvironment Prepare(PrepareEnvironmentRequest request)
     {
         // usedLinks 是本場次用到的全部連結；createdLinks 只含這次新建的。
         // 同一個目標的連結可能是其他進行中場次建的（共用的 Bridge、同一個 Mod），
@@ -99,64 +102,21 @@ public sealed class TestEnvironmentPreparer(
 
         try
         {
-            CleanupOldSaveData(liveSaveData);
+            CleanupOldSaveData(request.LiveSaveData);
 
-            saveData = Path.Combine(store.TestSaveDataDirectory, runId);
+            saveData = Path.Combine(store.TestSaveDataDirectory, request.RunId);
             var configDirectory = Path.Combine(saveData, "Config");
             Directory.CreateDirectory(configDirectory);
 
-            string testFolderName;
+            var testFolderName = ResolveTestFolderName(request.ModPath, request.PackageId, request.Paths.ModsDir!, Link);
+            var activeMods = request.OrderedActiveMods.ToList();
+            var bridgeState = PrepareBridge(request.Paths.ModsDir!, activeMods, Link);
 
-            if (IsDirectlyUnderModsDirectory(modPath, paths.ModsDir!))
-            {
-                // 受測 Mod 本來就住在 Mods/ 底下，RimWorld 自己會掃到它；再建一個連結
-                // 就是兩份同 packageId，遊戲端 ModLister 會直接報 Log.Error。
-                testFolderName = Path.GetFileName(Path.TrimEndingDirectorySeparator(modPath));
-            }
-            else
-            {
-                ValidatePackageIdForPath(packageId);
-                testFolderName = DirectoryLink.LinkPrefix + "Test-" + packageId;
-                var testLink = Path.GetFullPath(Path.Combine(paths.ModsDir!, testFolderName));
-
-                if (!PathText.IsDirectChildOf(testLink, paths.ModsDir!))
-                {
-                    throw new ArgumentException($"Invalid packageId for test link: {packageId}", nameof(packageId));
-                }
-
-                // 另一個進行中的場次從別的路徑測同一個 packageId 時，EnsureLink 會拒絕覆寫它的連結。
-                Link(testLink, modPath);
-            }
-
-            var bridgeSource = BridgeDirectory();
-            var bridgeState = new BridgeState { State = "unavailable", Reason = "Bridge source directory not found." };
-            var activeMods = orderedActiveMods.ToList();
-
-            if (bridgeSource is not null)
-            {
-                // Bridge 必須先有 DLL（預編譯或就地建置），否則 RimWorld 會載入一個沒有組件的空 Mod，
-                // 診斷就只剩 Player.log 這一條路。
-                var build = bridgeBuilder.Ensure(bridgeSource);
-
-                if (build is { Success: true, ModDirectory: not null })
-                {
-                    Link(Path.Combine(paths.ModsDir!, DirectoryLink.LinkPrefix + "Bridge"), build.ModDirectory);
-
-                    activeMods.Add(BridgePackageId);
-                    bridgeState = new BridgeState { State = "active", PackageId = BridgePackageId, Origin = build.Origin };
-                }
-                else
-                {
-                    // 不靜默降級：把原因寫進場次狀態，讓使用者知道為什麼只有 Player.log 診斷。
-                    bridgeState = new BridgeState { State = "unavailable", Reason = build.Error };
-                }
-            }
-
-            WriteModsConfig(configDirectory, paths.ModsConfig, activeMods, GameVersion.ReadFull(paths.InstallRoot));
-            CopyPrefs(configDirectory, paths.PrefsXml);
-            SeedConfig(configDirectory, seedConfig, testFolderName);
-            ApplyTestPrefs(configDirectory, mute);
-            WriteBridgeToken(tokenFile, token);
+            WriteModsConfig(configDirectory, request.Paths.ModsConfig, activeMods, GameVersion.ReadFull(request.Paths.InstallRoot));
+            CopyPrefs(configDirectory, request.Paths.PrefsXml);
+            SeedConfig(configDirectory, request.SeedConfig, testFolderName);
+            ApplyTestPrefs(configDirectory, request.Mute);
+            WriteBridgeToken(request.TokenFile, request.Token);
 
             return new PreparedEnvironment(saveData, usedLinks, createdLinks, activeMods, bridgeState);
         }
@@ -164,13 +124,66 @@ public sealed class TestEnvironmentPreparer(
         {
             // 佈置到一半失敗：使用者的 Mods 目錄不能留下指向工作區的孤兒連結，暫存存檔目錄也一併清理。
             RemoveLinks(createdLinks);
-            DeleteBridgeToken(tokenFile);
+            DeleteBridgeToken(request.TokenFile);
             if (saveData is not null)
             {
                 TryDeleteDirectory(saveData);
             }
             throw;
         }
+    }
+
+    private static string ResolveTestFolderName(
+        string modPath,
+        string packageId,
+        string modsDir,
+        Action<string, string> link)
+    {
+        if (IsDirectlyUnderModsDirectory(modPath, modsDir))
+        {
+            // 受測 Mod 本來就住在 Mods/ 底下，RimWorld 自己會掃到它；再建一個連結
+            // 就是兩份同 packageId，遊戲端 ModLister 會直接報 Log.Error。
+            return Path.GetFileName(Path.TrimEndingDirectorySeparator(modPath));
+        }
+
+        ValidatePackageIdForPath(packageId);
+        var testFolderName = DirectoryLink.LinkPrefix + "Test-" + packageId;
+        var testLink = Path.GetFullPath(Path.Combine(modsDir, testFolderName));
+
+        if (!PathText.IsDirectChildOf(testLink, modsDir))
+        {
+            throw new ArgumentException($"Invalid packageId for test link: {packageId}", nameof(packageId));
+        }
+
+        // 另一個進行中的場次從別的路徑測同一個 packageId 時，EnsureLink 會拒絕覆寫它的連結。
+        link(testLink, modPath);
+        return testFolderName;
+    }
+
+    private BridgeState PrepareBridge(
+        string modsDir,
+        List<string> activeMods,
+        Action<string, string> link)
+    {
+        var bridgeSource = BridgeDirectory();
+        if (bridgeSource is null)
+        {
+            return new BridgeState { State = "unavailable", Reason = "Bridge source directory not found." };
+        }
+
+        // Bridge 必須先有 DLL（預編譯或就地建置），否則 RimWorld 會載入一個沒有組件的空 Mod，
+        // 診斷就只剩 Player.log 這一條路。
+        var build = bridgeBuilder.Ensure(bridgeSource);
+
+        if (build is not { Success: true, ModDirectory: not null })
+        {
+            // 不靜默降級：把原因寫進場次狀態，讓使用者知道為什麼只有 Player.log 診斷。
+            return new BridgeState { State = "unavailable", Reason = build.Error };
+        }
+
+        link(Path.Combine(modsDir, DirectoryLink.LinkPrefix + "Bridge"), build.ModDirectory);
+        activeMods.Add(BridgePackageId);
+        return new BridgeState { State = "active", PackageId = BridgePackageId, Origin = build.Origin };
     }
 
     private static void ValidatePackageIdForPath(string packageId)

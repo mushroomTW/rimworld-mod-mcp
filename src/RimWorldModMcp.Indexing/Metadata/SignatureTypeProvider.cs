@@ -62,6 +62,8 @@ internal sealed class SignatureTypeProvider : ISignatureTypeProvider<string, Gen
             return "object";
         }
 
+        // Instance 為跨執行緒共用的無狀態單例，以 [ThreadStatic] 計數器隔離各執行緒的遞迴深度。
+#pragma warning disable S2696
         _specDepth++;
         try
         {
@@ -71,6 +73,7 @@ internal sealed class SignatureTypeProvider : ISignatureTypeProvider<string, Gen
         {
             _specDepth--;
         }
+#pragma warning restore S2696
     }
 
     public string GetSZArrayType(string elementType) => elementType + "[]";

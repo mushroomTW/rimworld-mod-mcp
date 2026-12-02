@@ -64,8 +64,6 @@ public static class SourceQueryService
     private const string MatchParam = "$match";
     private const string PathParam = "$path";
     private const string AssemblyParam = "$assembly";
-    private const string LimitParam = "$limit";
-    private const string OffsetParam = "$offset";
 
     private const string FtsDefaultSql = """
         SELECT s.assembly, s.path, s.text
@@ -194,7 +192,13 @@ public static class SourceQueryService
                 return new SourceSearchResult(results, BudgetExceeded: true, IncompleteReason: IncompleteCandidateBytes);
             }
 
-            var outcome = ProcessCandidate(regex, assembly, path, text, results, cap, stopwatch, cancellationToken);
+            var outcome = ProcessCandidate(
+                regex,
+                results,
+                cap,
+                stopwatch,
+                (assembly, path, text),
+                cancellationToken);
 
             if (outcome == CandidateOutcome.TimeBudgetExceeded)
             {
@@ -219,14 +223,13 @@ public static class SourceQueryService
 
     private static CandidateOutcome ProcessCandidate(
         Regex regex,
-        string assembly,
-        string path,
-        string text,
         List<SourceHit> results,
         int cap,
         System.Diagnostics.Stopwatch stopwatch,
+        (string Assembly, string Path, string Text) candidate,
         CancellationToken cancellationToken)
     {
+        var (assembly, path, text) = candidate;
         var line = 0;
 
         foreach (var raw in text.Split('\n'))

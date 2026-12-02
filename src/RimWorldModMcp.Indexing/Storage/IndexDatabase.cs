@@ -379,18 +379,17 @@ public sealed class IndexDatabase(StoreDirectories store)
         }
     }
 
-    private static bool TryExecute(SqliteConnection connection, string sql)
+    private static void TryExecute(SqliteConnection connection, string sql)
     {
         try
         {
             using var command = connection.CreateCommand();
             command.CommandText = sql;
             command.ExecuteNonQuery();
-            return true;
         }
         catch (SqliteException)
         {
-            return false;
+            // PRAGMA 回退失敗時忽略即可。
         }
     }
 

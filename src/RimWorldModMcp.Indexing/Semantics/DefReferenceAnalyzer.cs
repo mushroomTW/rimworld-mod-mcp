@@ -133,7 +133,7 @@ public static class DefReferenceAnalyzer
 
     /// <summary>這一行是否以 <c>XxxDefOf.＜defName＞</c> 引用該 Def（區分大小寫，與 C# 一致）。</summary>
     public static bool IsDefOfUsage(string line, string defName)
-        => Regex.IsMatch(line, $@"\b\w*DefOf\.{Regex.Escape(defName)}\b", RegexOptions.CultureInvariant);
+        => Regex.IsMatch(line, $@"\b\w*DefOf\.{Regex.Escape(defName)}\b", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     /// <summary>
     /// 當場掃描一個 Mod 的 Def XML，找出引用 <paramref name="defName"/> 的位置。
@@ -165,34 +165,8 @@ public static class DefReferenceAnalyzer
                 continue;
             }
 
-            XElement? root;
-
-            try
-            {
-                if (new FileInfo(file).Length > MaxModXmlBytes)
-                {
-                    continue;
-                }
-
-                var text = File.ReadAllText(file);
-
-                if (!text.Contains(defName, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                var settings = RimWorldModMcp.Core.Platform.SafeXml.CreateReaderSettings();
-                settings.MaxCharactersInDocument = MaxModXmlBytes;
-                using var stringReader = new StringReader(text);
-                using var xmlReader = XmlReader.Create(stringReader, settings);
-                root = XDocument.Load(xmlReader, LoadOptions.SetLineInfo).Root;
-            }
-            catch (Exception e) when (e is IOException or XmlException or UnauthorizedAccessException)
-            {
-                continue;
-            }
-
-            if (root is null || root.Name.LocalName != "Defs")
+            var root = TryLoadDefsRoot(file, defName);
+            if (root is null)
             {
                 continue;
             }
@@ -212,6 +186,34 @@ public static class DefReferenceAnalyzer
         }
 
         return found;
+    }
+
+    private static XElement? TryLoadDefsRoot(string file, string defName)
+    {
+        try
+        {
+            if (new FileInfo(file).Length > MaxModXmlBytes)
+            {
+                return null;
+            }
+
+            var text = File.ReadAllText(file);
+            if (!text.Contains(defName, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            var settings = RimWorldModMcp.Core.Platform.SafeXml.CreateReaderSettings();
+            settings.MaxCharactersInDocument = MaxModXmlBytes;
+            using var stringReader = new StringReader(text);
+            using var xmlReader = XmlReader.Create(stringReader, settings);
+            var root = XDocument.Load(xmlReader, LoadOptions.SetLineInfo).Root;
+            return root?.Name.LocalName == "Defs" ? root : null;
+        }
+        catch (Exception e) when (e is IOException or XmlException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private static int Line(XElement element)

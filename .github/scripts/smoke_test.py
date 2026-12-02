@@ -41,7 +41,9 @@ def main() -> None:
                 "params": {"name": "rimworld_status", "arguments": {}},
             },
         ]
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        assert proc.stderr is not None
         for req in requests:
             proc.stdin.write(json.dumps(req) + "\n")
         proc.stdin.flush()

@@ -14,6 +14,8 @@ namespace RimWorldModMcp.Core.Platform;
 /// </summary>
 public static class DotnetHost
 {
+    private const string DotnetName = "dotnet";
+
     public static string Executable()
     {
         var hostPath = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
@@ -27,14 +29,14 @@ public static class DotnetHost
         var processPath = Environment.ProcessPath;
 
         if (processPath is not null &&
-            Path.GetFileNameWithoutExtension(processPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            Path.GetFileNameWithoutExtension(processPath).Equals(DotnetName, StringComparison.OrdinalIgnoreCase))
         {
             return processPath;
         }
 
         // 單一執行檔或全域 tool apphost 下 ProcessPath 不是 dotnet：顯式從 PATH（排除相對／空目錄）與標準安裝位置尋找絕對路徑，
         // 避免 Windows CreateProcess 優先搜尋呼叫行程的目前目錄（CWD 劫持）。
-        var fileName = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+        var fileName = OperatingSystem.IsWindows() ? "dotnet.exe" : DotnetName;
 
         foreach (var dir in CandidateDotnetDirectories())
         {
@@ -46,7 +48,7 @@ public static class DotnetHost
             }
         }
 
-        return "dotnet";
+        return DotnetName;
     }
 
     private static IEnumerable<string> CandidateDotnetDirectories()
@@ -79,7 +81,7 @@ public static class DotnetHost
 
             if (!string.IsNullOrWhiteSpace(programFiles))
             {
-                yield return Path.Combine(programFiles, "dotnet");
+                yield return Path.Combine(programFiles, DotnetName);
             }
         }
         else

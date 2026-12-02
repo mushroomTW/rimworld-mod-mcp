@@ -35,6 +35,25 @@ public static class LoadOrderResolver
 
     public static LoadOrder Resolve(IReadOnlyList<ModInfo> selected, IReadOnlyList<ModInfo> available)
     {
+        var index = BuildModIndex(selected, available);
+        var wanted = new HashSet<string>(selected.Select(m => m.PackageId), StringComparer.Ordinal);
+        var missing = new List<string>();
+        var skippedLoadAfter = new List<string>();
+        var loadBeforeCoreConflicts = new List<string>();
+        var droppedDependencyOrder = new List<string>();
+
+        ExpandDependencies(wanted, index, missing);
+        CheckIncompatibilities(wanted, index);
+
+        var ordered = TopologicalSort(wanted, index, skippedLoadAfter, loadBeforeCoreConflicts, droppedDependencyOrder);
+
+        return new LoadOrder(ordered, missing, skippedLoadAfter, loadBeforeCoreConflicts, droppedDependencyOrder);
+    }
+
+    private static Dictionary<string, ModInfo> BuildModIndex(
+        IReadOnlyList<ModInfo> selected,
+        IReadOnlyList<ModInfo> available)
+    {
         // 同一個 packageId 可能同時出現在本機 Mods 與 Workshop：優先保留本機版，並以 selected 覆蓋。
         var index = new Dictionary<string, ModInfo>(StringComparer.Ordinal);
 
@@ -52,13 +71,14 @@ public static class LoadOrderResolver
             index.TryAdd(mod.PackageId, mod);
         }
 
-        var wanted = new HashSet<string>(selected.Select(m => m.PackageId), StringComparer.Ordinal);
+        return index;
+    }
 
-        var missing = new List<string>();
-        var skippedLoadAfter = new List<string>();
-        var loadBeforeCoreConflicts = new List<string>();
-        var droppedDependencyOrder = new List<string>();
-
+    private static void ExpandDependencies(
+        HashSet<string> wanted,
+        Dictionary<string, ModInfo> index,
+        List<string> missing)
+    {
         // 先把硬相依遞迴展開進選集。
         var frontier = new Queue<string>(wanted);
 
@@ -89,12 +109,6 @@ public static class LoadOrderResolver
                 }
             }
         }
-
-        CheckIncompatibilities(wanted, index);
-
-        var ordered = TopologicalSort(wanted, index, skippedLoadAfter, loadBeforeCoreConflicts, droppedDependencyOrder);
-
-        return new LoadOrder(ordered, missing, skippedLoadAfter, loadBeforeCoreConflicts, droppedDependencyOrder);
     }
 
     private static void CheckIncompatibilities(HashSet<string> wanted, Dictionary<string, ModInfo> index)
@@ -315,30 +329,33 @@ public static class LoadOrderResolver
                 continue;
             }
 
-            foreach (var next in ExplicitAfter(mod, afterEdgesFromBefore).Where(wanted.Contains))
+            if (TryStepNeighbors(ExplicitAfter(mod, afterEdgesFromBefore).Where(wanted.Contains), target, true, visited, queue)
+                || TryStepNeighbors(mod.Dependencies.Where(wanted.Contains), target, usedExplicit, visited, queue))
             {
-                if (next == target)
-                {
-                    return true;
-                }
+                return true;
+            }
+        }
 
-                if (visited.Add((next, true)))
-                {
-                    queue.Enqueue((next, true));
-                }
+        return false;
+    }
+
+    private static bool TryStepNeighbors(
+        IEnumerable<string> neighbors,
+        string target,
+        bool nextUsedExplicit,
+        HashSet<(string Node, bool UsedExplicit)> visited,
+        Queue<(string Node, bool UsedExplicit)> queue)
+    {
+        foreach (var next in neighbors)
+        {
+            if (next == target && nextUsedExplicit)
+            {
+                return true;
             }
 
-            foreach (var next in mod.Dependencies.Where(wanted.Contains))
+            if (visited.Add((next, nextUsedExplicit)))
             {
-                if (next == target && usedExplicit)
-                {
-                    return true;
-                }
-
-                if (visited.Add((next, usedExplicit)))
-                {
-                    queue.Enqueue((next, usedExplicit));
-                }
+                queue.Enqueue((next, nextUsedExplicit));
             }
         }
 

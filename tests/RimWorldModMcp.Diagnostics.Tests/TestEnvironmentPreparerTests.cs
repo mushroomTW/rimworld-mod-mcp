@@ -340,7 +340,7 @@ public sealed class TestEnvironmentPreparerTests
                 ModsConfig: null,
                 PrefsXml: null);
 
-            Assert.Throws<ArgumentException>(() => preparer.Prepare(
+            Assert.Throws<ArgumentException>(() => preparer.Prepare(new PrepareEnvironmentRequest(
                 "1700000000-0123abcd",
                 modPath,
                 maliciousPackageId,
@@ -350,7 +350,7 @@ public sealed class TestEnvironmentPreparerTests
                 Path.Combine(root, "data", "token"),
                 new SeedConfigFiles([], []),
                 [],
-                mute: true));
+                Mute: true)));
         }
         finally
         {

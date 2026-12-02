@@ -61,28 +61,14 @@ public sealed class TestCycleTools(
 
         if (target is not null)
         {
-            // 與 list_test_diagnostics 相同的理由：daemon 是另一個行程寫檔，只能輪詢，
-            // 但把輪詢留在 server 端，agent 的一次呼叫就抵過原本十次「到了沒」。
-            var elapsed = System.Diagnostics.Stopwatch.StartNew();
-            var budget = TimeSpan.FromSeconds(Math.Clamp(wait_seconds, 0, 50));
-
-            while (!Reached(state, target) && elapsed.Elapsed < budget)
+            var (overrideSession, updatedState) = await WaitForTargetStateAsync(
+                session.RunId, target, wait_seconds, state, cancellationToken).ConfigureAwait(false);
+            if (overrideSession is not null)
             {
-                // 場次已停止或目錄被移除時立刻跳出，不必空等滿 50 秒。
-                if (!registry.Exists(session.RunId))
-                {
-                    return ToResult(TestSession.Idle, game: null);
-                }
-
-                var current = registry.Sessions(session.RunId).Read();
-                if (current.State is not ("starting" or "running"))
-                {
-                    return ToResult(current, state);
-                }
-
-                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
-                state = gameState.Read();
+                return ToResult(overrideSession, updatedState);
             }
+
+            state = updatedState;
         }
 
         // 狀態在等待期間可能已改變（例如被停止或清除），回傳時安全重讀。
@@ -90,6 +76,40 @@ public sealed class TestCycleTools(
             ? ToResult(testCycle.Status(session.RunId), state)
             : ToResult(TestSession.Idle, game: null);
     });
+
+    private async Task<(TestSession? OverrideSession, GameStateRecord? State)> WaitForTargetStateAsync(
+        string runId,
+        string target,
+        int waitSeconds,
+        GameStateRecord? state,
+        CancellationToken cancellationToken)
+    {
+        // 與 list_test_diagnostics 相同的理由：daemon 是另一個行程寫檔，只能輪詢，
+        // 但把輪詢留在 server 端，agent 的一次呼叫就抵過原本十次「到了沒」。
+        var gameState = registry.GameState(runId);
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var budget = TimeSpan.FromSeconds(Math.Clamp(waitSeconds, 0, 50));
+
+        while (!Reached(state, target) && elapsed.Elapsed < budget)
+        {
+            // 場次已停止或目錄被移除時立刻跳出，不必空等滿 50 秒。
+            if (!registry.Exists(runId))
+            {
+                return (TestSession.Idle, null);
+            }
+
+            var current = registry.Sessions(runId).Read();
+            if (current.State is not (TestCycleService.StateStarting or TestCycleService.StateRunning))
+            {
+                return (current, state);
+            }
+
+            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+            state = gameState.Read();
+        }
+
+        return (null, state);
+    }
 
     private static bool Reached(GameStateRecord? state, string target)
         => state is not null && string.Equals(state.ProgramState, target, StringComparison.OrdinalIgnoreCase);
@@ -117,6 +137,7 @@ public sealed class TestCycleTools(
 
     [McpServerTool(Name = "list_test_diagnostics", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description("List deduplicated session diagnostics. Poll incrementally by passing previous latest_at/latest_sequence as since_at/since_sequence with wait_seconds > 0.")]
+#pragma warning disable S107 // MCP 工具參數直接對應 inputSchema 契約，不可合併為物件
     public Task<ListDiagnosticsResult> ListTestDiagnostics(
         [Description("Filter: error, warning, diagnostic, loaded_mods, performance.")]
         string? type = null,
@@ -133,6 +154,7 @@ public sealed class TestCycleTools(
         [Description(RunIdDescription)]
         string? run_id = null,
         CancellationToken cancellationToken = default) => ToolGuard.RunAsync(async () =>
+#pragma warning restore S107
     {
         var session = testCycle.Status(run_id);
 

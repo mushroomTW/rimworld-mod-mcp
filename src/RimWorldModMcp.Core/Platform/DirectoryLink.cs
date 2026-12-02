@@ -169,21 +169,9 @@ public static class DirectoryLink
             // 解析後再拼回剩餘相對路徑。
             while (current is not null)
             {
-                if (current.LinkTarget is not null || (current.Exists && current.Attributes.HasFlag(FileAttributes.ReparsePoint)))
+                if (TryResolveReparsePoint(current, trailing, out var resolvedPath))
                 {
-                    var resolved = current.ResolveLinkTarget(returnFinalTarget: true)?.FullName;
-
-                    if (resolved is not null)
-                    {
-                        var combined = resolved;
-
-                        while (trailing.Count > 0)
-                        {
-                            combined = Path.Combine(combined, trailing.Pop());
-                        }
-
-                        return combined;
-                    }
+                    return resolvedPath;
                 }
 
                 if (current.Parent is null)
@@ -201,6 +189,28 @@ public static class DirectoryLink
         {
             return path;
         }
+    }
+
+    private static bool TryResolveReparsePoint(DirectoryInfo current, Stack<string> trailing, out string resolvedPath)
+    {
+        var isReparse = current.LinkTarget is not null
+            || (current.Exists && current.Attributes.HasFlag(FileAttributes.ReparsePoint));
+
+        if (isReparse && current.ResolveLinkTarget(returnFinalTarget: true)?.FullName is { } resolved)
+        {
+            var combined = resolved;
+
+            while (trailing.Count > 0)
+            {
+                combined = Path.Combine(combined, trailing.Pop());
+            }
+
+            resolvedPath = combined;
+            return true;
+        }
+
+        resolvedPath = string.Empty;
+        return false;
     }
 
     private static string Normalise(string path)
