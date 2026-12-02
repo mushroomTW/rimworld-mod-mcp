@@ -32,11 +32,26 @@ public sealed class TestCycleService(
     TestEnvironmentPreparer environment,
     GameLauncher launcher,
     CriticalSectionLock locks,
-    TestSessionStore sessions,
+    TestSessionRegistry registry,
     DaemonBootstrapper daemons,
-    DiagnosticStore diagnostics,
-    GameStateStore gameState)
+    DaemonRecordStore daemonRecords)
 {
+    /// <summary>
+    /// 等其他場次讓出共用 Player.log 的上限。新遊戲一啟動就會清空共用的 Player.log，
+    /// 所以必須等前一場的 Bridge 把 log 換到自己的檔案（通常 10～30 秒）。
+    /// 再加上佈置環境的時間，整次呼叫要壓在常見 client 約 60 秒的工具逾時之內。
+    /// </summary>
+    private static readonly TimeSpan SharedLogWaitTimeout = TimeSpan.FromSeconds(40);
+
+    /// <summary>test 鎖只保護短臨界區，但佈置環境可能要就地建置 Bridge，給足等待時間。</summary>
+    private static readonly TimeSpan LockTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>停止的場次保留這麼久，讓 agent 停止後仍讀得到診斷。</summary>
+    private static readonly TimeSpan StoppedRetention = TimeSpan.FromDays(1);
+
+    /// <summary>本 MCP server 行程的啟動時間，用來認出自己啟動的場次（防 PID 重用）。</summary>
+    private readonly DateTime? _ownerStartUtc = processes.StartTimeUtc(Environment.ProcessId);
+
     public TestSession Start(
         string modPath,
         IReadOnlyList<string>? companionMods,
@@ -78,47 +93,105 @@ public sealed class TestCycleService(
         }
 
         var token = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(24));
+        var deadline = DateTime.UtcNow + SharedLogWaitTimeout;
 
-        // 鎖只保護「檢查單一場次 → 佈置環境 → 啟動遊戲」這段臨界區。
-        // 場次開始之後改由狀態檔維持單一場次——否則忘記停止的場次會把鎖
+        // 鎖只保護「檢查其他場次 → 佈置環境 → 啟動遊戲」這段臨界區。
+        // 場次開始之後由各自的狀態檔記錄——否則忘記停止的場次會把鎖
         // 留在長壽的 MCP server 程序名下，殘骸回收永遠不會觸發。
-        var lockToken = locks.Acquire("test", new Dictionary<string, string> { ["run_id"] = runId });
+        while (true)
+        {
+            TestSession? blocker;
 
+            using (locks.Hold("test", LockTimeout, new Dictionary<string, string> { ["run_id"] = runId }))
+            {
+                var context = new StartContext(runId, mod, info.PackageId, paths, modSet, warnings, token, seedFiles, quickTest, noWindow, mute);
+                var (session, blocking) = StartLocked(context);
+
+                if (session is not null)
+                {
+                    return session;
+                }
+
+                blocker = blocking;
+            }
+
+            if (DateTime.UtcNow >= deadline)
+            {
+                throw new InvalidOperationException(SharedLogMessage(blocker!)
+                    + " Retry run_test_cycle shortly, or stop that session with stop_test(run_id=" + blocker!.RunId + ").");
+            }
+
+            // 在鎖外等：持鎖等待會連 stop_test 與其他場次的啟動一起擋住。
+            Thread.Sleep(1000);
+        }
+    }
+
+    private sealed record StartContext(
+        string RunId,
+        string Mod,
+        string PackageId,
+        RimWorldPaths Paths,
+        TestModSet ModSet,
+        IReadOnlyList<string> Warnings,
+        string Token,
+        IReadOnlyList<string> SeedFiles,
+        bool QuickTest,
+        bool NoWindow,
+        bool Mute);
+
+    /// <summary>
+    /// 在 test 鎖內嘗試啟動。另一個存活場次仍在使用共用的 Player.log 時回傳那個場次，
+    /// 由呼叫端在鎖外等待後重試。
+    /// </summary>
+    private (TestSession? Session, TestSession? Blocker) StartLocked(StartContext context)
+    {
+        var paths = context.Paths;
+        var all = registry.ReadAll();
+
+        // 遊戲自己重開過的話記錄的 PID 已經死了，必須連重開後的行程一起看——
+        // 否則下面會拆掉那個仍在執行的遊戲正在用的連結。
+        var live = all.Where(s => IsSessionGameAlive(s, paths.Executable)).ToList();
+
+        // 遊戲已經結束、卻沒有人呼叫 stop_test 的場次（例如崩潰）：它的連結還躺在
+        // 使用者的 Mods 目錄裡，這是清理它們的時機。daemon 不停——馬上就要用。
+        foreach (var ended in all.Where(s => s.State is "starting" or "running" or "needs_cleanup" && !live.Contains(s)))
+        {
+            StopLocked(ended, terminateGame: false, live, stopDaemon: false, paths.Executable);
+        }
+
+        registry.PruneStopped(StoppedRetention);
+
+        // 新遊戲一啟動就會清空共用的 Player.log。還沒把 log 換走的場次會因此遺失
+        // 它的日誌，而它的 Bridge 之後複製過去的會是新遊戲的內容。
+        var blocker = live.FirstOrDefault(UsesSharedPlayerLog);
+
+        if (blocker is not null)
+        {
+            return (null, blocker);
+        }
+
+        // 使用者自己開著遊戲時不能動 Mods 目錄——連結會被鎖住，而且會干擾他的存檔。
+        // 測試場次的遊戲（含重開後的行程）不算。
+        var sessionGames = live
+            .SelectMany(s => FindRestartedGames(s, paths.Executable).Select(game => game.Pid).Append(s.GamePid ?? -1))
+            .ToHashSet();
+
+        if (launcher.RunningGamePids(paths.Executable!).Any(pid => !sessionGames.Contains(pid)))
+        {
+            throw new InvalidOperationException("RimWorld is running outside a test session. Close the game before starting a test.");
+        }
+
+        var tokenFile = registry.BridgeTokenFile(context.RunId);
         PreparedEnvironment? prepared = null;
         int? daemonPid = null;
 
         try
         {
-            // 單一場次的檢查必須在鎖之內。放在鎖之外的話，兩個並行的
-            // run_test_cycle 會同時通過檢查、啟動兩個遊戲、互相覆寫狀態檔，
-            // 其中一個的 PID 從此遺失成為孤兒。
-            var active = sessions.Read();
-
-            // 遊戲自己重開過的話記錄的 PID 已經死了，必須連重開後的行程一起看——
-            // 否則下面會拆掉那個仍在執行的遊戲正在用的連結。
-            if (IsSessionGameAlive(active, paths.Executable))
-            {
-                throw new InvalidOperationException(
-                    $"A test session is already running (run_id={active.RunId}). Call stop_test(confirm=true) first.");
-            }
-
-            // 上一場次的遊戲崩潰時 Stop() 沒被呼叫，它的連結還躺在使用者的
-            // Mods 目錄裡——狀態檔即將被覆寫，這是最後的清理機會。
-            //
-            // 清不掉的必須帶進新場次（見下面的 Links）：丟掉結果的話，那個連結
-            // 從此沒人追蹤，會永久留在使用者的 Mods 目錄，stop_test 也不會再補清。
-            var orphanedLinks = TestEnvironmentPreparer.RemoveLinks(active.Links);
-
-            // 使用者自己開著遊戲時不能動 Mods 目錄——連結會被鎖住，而且會干擾他的存檔。
-            if (launcher.IsGameRunning(paths.Executable))
-            {
-                throw new InvalidOperationException("RimWorld is running. Close the game before starting a test.");
-            }
-
-            prepared = environment.Prepare(runId, mod, info.PackageId, paths, modSet.ActiveMods, token, new SeedConfigFiles(seedFiles, modSet.OtherModFolders), mute);
-
-            diagnostics.Clear();
-            gameState.Clear();
+            prepared = environment.Prepare(
+                context.RunId, context.Mod, context.PackageId, paths, context.ModSet.ActiveMods, context.Token, tokenFile,
+                new SeedConfigFiles(context.SeedFiles, context.ModSet.OtherModFolders),
+                [.. live.Select(s => s.SaveData).OfType<string>()],
+                context.Mute);
 
             // daemon 必須在啟動遊戲之前就緒，否則最早的診斷會漏掉。
             var (daemonState, ownedPid) = daemons.Ensure();
@@ -132,15 +205,14 @@ public sealed class TestCycleService(
             var session = new TestSession
             {
                 State = "starting",
-                RunId = runId,
+                RunId = context.RunId,
                 StartedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Mod = mod,
+                Mod = context.Mod,
                 SaveData = prepared.SaveData,
                 ActiveMods = prepared.ActiveMods,
-                SkippedLoadAfter = modSet.SkippedLoadAfter,
-                Warnings = warnings,
-                // 上一場次清不掉的孤兒連結也納入追蹤，stop_test 才有機會補清並回報。
-                Links = [.. prepared.Links, .. orphanedLinks],
+                SkippedLoadAfter = context.ModSet.SkippedLoadAfter,
+                Warnings = context.Warnings,
+                Links = prepared.Links,
                 PlayerLog = paths.PlayerLog,
                 LogOffset = logOffset,
                 PreviousLogStamp = paths.PlayerLog is not null ? PlayerLogTailer.PreviousLogStamp(paths.PlayerLog) : null,
@@ -149,11 +221,14 @@ public sealed class TestCycleService(
                 Daemon = daemonState,
                 DaemonPid = daemonPid,
                 DaemonStartUtc = daemonStartUtc,
+                OwnerPid = Environment.ProcessId,
+                OwnerStartUtc = _ownerStartUtc,
             };
 
+            var sessions = registry.Sessions(context.RunId);
             sessions.Write(session);
 
-            using var game = launcher.Launch(paths, prepared.SaveData, quickTest, noWindow, token);
+            using var game = launcher.Launch(paths, prepared.SaveData, context.QuickTest, context.NoWindow, context.Token);
 
             session = session with
             {
@@ -165,30 +240,42 @@ public sealed class TestCycleService(
             };
             sessions.Write(session);
 
-            return session;
+            return (session, null);
         }
         catch
         {
             // Prepare 之後的失敗要把佈好的環境拆乾淨，否則使用者的 Mods 目錄
-            // 會留下指向工作區的孤兒連結。（Prepare 內部的失敗由它自己回滾。）
+            // 會留下指向工作區的孤兒連結。只拆這次新建的：共用的連結還有別場在用。
+            //（Prepare 內部的失敗由它自己回滾。）
             if (prepared is not null)
             {
-                TestEnvironmentPreparer.RemoveLinks(prepared.Links);
-                environment.DeleteBridgeToken();
+                TestEnvironmentPreparer.RemoveLinks(prepared.CreatedLinks);
+                TestEnvironmentPreparer.DeleteBridgeToken(tokenFile);
             }
 
-            if (daemonPid is { } owned)
+            // 自己剛啟動的 daemon 只有在沒有其他場次時才能停，否則它們的診斷會中斷。
+            if (daemonPid is { } owned && live.Count == 0)
             {
                 processes.Terminate(owned);
             }
 
+            registry.Delete(context.RunId);
             throw;
         }
-        finally
-        {
-            locks.Release("test", lockToken);
-        }
     }
+
+    /// <summary>
+    /// 場次是否仍在寫共用的 Player.log：Bridge 不可用（整場都寫共用檔），
+    /// 或 Bridge 還沒把 log 換到場次自己的檔案。
+    /// </summary>
+    private static bool UsesSharedPlayerLog(TestSession session)
+        => session.Bridge?.State != "active"
+           || session.SaveData is null
+           || !File.Exists(PlayerLogTailer.RedirectedLogPath(session.SaveData));
+
+    private static string SharedLogMessage(TestSession blocker) => blocker.Bridge?.State == "active"
+        ? $"Test session {blocker.RunId} is still starting: its game has not yet moved its log out of the shared Player.log, and a new game would wipe it."
+        : $"Test session {blocker.RunId} runs without the Bridge, so its game writes the shared Player.log for its whole lifetime; a new game would wipe it.";
 
     /// <summary>進臨界區之前就把設定檔路徑驗證完，缺檔不該走到佈置環境才失敗。</summary>
     private static List<string> ResolveSeedConfig(IReadOnlyList<string>? seedConfig)
@@ -217,23 +304,37 @@ public sealed class TestCycleService(
         return resolved;
     }
 
-    /// <summary>停止測試場次並清理。與 Start 共用 test 鎖，避免拆掉啟動中的場次（F06）。</summary>
-    public TestSession Stop(bool terminateGame)
+    /// <summary>
+    /// 停止測試場次並清理。與 Start 共用 test 鎖，避免拆掉啟動中的場次（F06）。
+    /// <paramref name="runId"/> 省略時見 <see cref="Resolve"/>。
+    /// </summary>
+    public TestSession Stop(string? runId, bool terminateGame)
     {
         // 與 Start 同一把跨程序鎖：Start 在「檢查→佈置→啟動」臨界區內持有它，
         // Stop 若不取鎖會在 starting 中間狀態刪除連結與目錄，造成狀態與環境不一致。
-        // 鎖被佔用時拋 LockHeldException（可重試），而不是靜默破壞啟動中的場次。
-        using var _ = locks.Hold("test", new Dictionary<string, string> { ["operation"] = "stop_test" });
+        using var _ = locks.Hold("test", LockTimeout, new Dictionary<string, string> { ["operation"] = "stop_test" });
 
-        var session = sessions.Read();
+        var session = Resolve(runId);
 
-        if (session.State is "idle" or "stopped")
+        if (session.RunId is null || session.State is "idle" or "stopped")
         {
             return session;
         }
 
         var executable = locator.Detect().Executable;
-        var (daemonStopped, gameStopped, survivors) = TerminateProcesses(session, terminateGame, executable);
+        var others = registry.ReadAll()
+            .Where(s => s.RunId != session.RunId && IsSessionGameAlive(s, executable))
+            .ToList();
+
+        // daemon 是所有場次共用的，最後一個存活的場次停止時才停它。
+        return StopLocked(session, terminateGame, others, stopDaemon: others.Count == 0, executable);
+    }
+
+    /// <summary>在 test 鎖內停止一個場次。<paramref name="others"/> 是其他仍存活的場次，它們在用的連結不拆。</summary>
+    private TestSession StopLocked(TestSession session, bool terminateGame, IReadOnlyList<TestSession> others, bool stopDaemon, string? executable)
+    {
+        var runId = session.RunId!;
+        var (daemonStopped, gameStopped, survivors) = TerminateProcesses(session, terminateGame, stopDaemon, executable);
 
         // 記錄的 PID 死了不代表遊戲結束了：遊戲自己重開後換了新 PID。
         SessionGame? aliveGame = null;
@@ -251,53 +352,34 @@ public sealed class TestCycleService(
         }
         var gameStillAlive = aliveGame is not null;
 
+        // 其他存活場次也在用的連結（共用的 Bridge、同一個 Mod）交給它們，不拆也不再追蹤。
+        var shared = others.SelectMany(s => s.Links).Select(l => l.Link).ToHashSet(StringComparer.FromComparison(PathText.Comparison));
+        var ownLinks = session.Links.Where(l => !shared.Contains(l.Link)).ToList();
+
         // 遊戲還活著就不拆連結：它仍透過這些連結載入 Mod（例如切換語言後的重載）。
         // 連結留在 needs_cleanup 狀態裡，由之後的 stop_test(terminate_game=true) 清掉。
-        var remaining = gameStillAlive ? [.. session.Links] : RemoveSessionLinks(session.Links);
+        var remaining = gameStillAlive ? ownLinks : RemoveSessionLinks(ownLinks);
 
-        environment.DeleteBridgeToken();
+        TestEnvironmentPreparer.DeleteBridgeToken(registry.BridgeTokenFile(runId));
 
         TryDeleteSaveData(session.SaveData, gameStillAlive);
 
-        // 寫回前驗證 run_id：若期間有新場次寫入（例如另一個 Start 在我們等待鎖後搶先），
-        // 不可用舊工作覆蓋新場次。
-        var current = sessions.Read();
-
-        if (session.RunId is not null && current.RunId is not null
-            && !string.Equals(current.RunId, session.RunId, StringComparison.Ordinal)
-            && current.State is "starting" or "running")
-        {
-            return current;
-        }
-
         var saveDataRemaining = session.SaveData is not null && Directory.Exists(session.SaveData);
+        var terminated = new TerminationResult { Daemon = daemonStopped, Game = gameStopped };
+        var sessions = registry.Sessions(runId);
 
         // 遊戲仍存活或仍有殘留資源時，不可寫無動作的 stopped（會丟掉 PID 與連結追蹤，
         // 下一次 Stop(true) 因提前返回而永遠清不掉，F05）。
         if (gameStillAlive || remaining.Count > 0 || saveDataRemaining)
         {
-            var pending = new TestSession
+            var pending = session with
             {
                 State = "needs_cleanup",
-                RunId = session.RunId,
-                StartedAt = session.StartedAt,
-                Mod = session.Mod,
-                SaveData = session.SaveData,
-                ActiveMods = session.ActiveMods,
-                SkippedLoadAfter = session.SkippedLoadAfter,
                 Links = remaining,
-                PlayerLog = session.PlayerLog,
-                LogOffset = session.LogOffset,
-                PreviousLogStamp = session.PreviousLogStamp,
-                BridgePort = session.BridgePort,
-                Bridge = session.Bridge,
-                Daemon = session.Daemon,
-                DaemonPid = session.DaemonPid,
-                DaemonStartUtc = session.DaemonStartUtc,
                 GamePid = aliveGame?.Pid,
                 GameStartUtc = aliveGame?.StartUtc,
-                PreviousRun = session.RunId,
-                Terminated = new TerminationResult { Daemon = daemonStopped, Game = gameStopped },
+                PreviousRun = runId,
+                Terminated = terminated,
             };
 
             sessions.Write(pending);
@@ -307,8 +389,14 @@ public sealed class TestCycleService(
         var stopped = new TestSession
         {
             State = "stopped",
-            PreviousRun = session.RunId,
-            Terminated = new TerminationResult { Daemon = daemonStopped, Game = gameStopped },
+            // run_id 留著：場次目錄以它為名，停止後仍要能以 run_id 讀到這一場的診斷。
+            RunId = runId,
+            StartedAt = session.StartedAt,
+            Mod = session.Mod,
+            OwnerPid = session.OwnerPid,
+            OwnerStartUtc = session.OwnerStartUtc,
+            PreviousRun = runId,
+            Terminated = terminated,
             // 沒能移除的連結要留在狀態裡，讓使用者知道 Mods 目錄還有殘留，
             // 也讓下一次 stop_test 有機會補清。
             Links = remaining,
@@ -317,11 +405,63 @@ public sealed class TestCycleService(
         sessions.Write(stopped);
 
         // 場次結束後就沒有遊戲了；留著舊狀態會讓 test_status 看起來像遊戲還在跑。
-        gameState.Clear();
+        registry.GameState(runId).Clear();
         return stopped;
     }
 
-    public TestSession Status() => sessions.Read();
+    public TestSession Status(string? runId) => Resolve(runId);
+
+    /// <summary>
+    /// 找出工具呼叫指的場次。指定 run_id 就用它；省略時依序找：
+    /// 本 MCP 行程啟動、仍在進行的唯一場次 → 擁有者行程已結束的唯一進行中場次
+    ///（MCP server 重啟後接回原本的場次）→ 本行程最近一次啟動的場次。
+    /// 候選不只一個時要求指定 run_id，不替呼叫端猜。
+    /// </summary>
+    public TestSession Resolve(string? runId)
+    {
+        if (!string.IsNullOrWhiteSpace(runId))
+        {
+            return registry.Exists(runId)
+                ? registry.Sessions(runId).Read()
+                : throw new KeyNotFoundException($"No test session with run_id={runId}.");
+        }
+
+        var all = registry.ReadAll();
+        var active = all.Where(s => s.State is "starting" or "running" or "needs_cleanup").ToList();
+
+        var mine = active.Where(IsOwnedByThisServer).ToList();
+
+        if (mine.Count > 0)
+        {
+            return Single(mine, "started from this server");
+        }
+
+        var orphans = active.Where(s => !IsOwnerAlive(s)).ToList();
+
+        if (orphans.Count > 0)
+        {
+            return Single(orphans, "whose MCP server has exited");
+        }
+
+        return all.Where(IsOwnedByThisServer).MaxBy(s => s.StartedAt) ?? TestSession.Idle;
+
+        static TestSession Single(List<TestSession> candidates, string description) => candidates.Count == 1
+            ? candidates[0]
+            : throw new InvalidOperationException(
+                $"Several test sessions {description} are active ({string.Join(", ", candidates.Select(s => s.RunId))}); pass run_id.");
+    }
+
+    private bool IsOwnedByThisServer(TestSession session)
+        => session.OwnerPid == Environment.ProcessId && StartTimesMatch(session.OwnerStartUtc, _ownerStartUtc);
+
+    private bool IsOwnerAlive(TestSession session)
+        => session.OwnerPid is { } pid
+           && processes.IsAlive(pid)
+           && StartTimesMatch(session.OwnerStartUtc, processes.StartTimeUtc(pid));
+
+    /// <summary>任一邊拿不到時只比 PID；拿得到就容忍一秒的檔案往返精度差。</summary>
+    private static bool StartTimesMatch(DateTime? recorded, DateTime? actual)
+        => recorded is null || actual is null || Math.Abs((recorded.Value - actual.Value).TotalSeconds) <= 1;
 
     private TestModSet ResolveModSet(ModInfo mod, IReadOnlyList<string>? companionMods)
     {
@@ -384,7 +524,7 @@ public sealed class TestCycleService(
     /// 沒掃描（未要求終止遊戲）或輪數用完時為 null，呼叫端要自己再掃一次。
     /// </summary>
     private (bool daemonStopped, bool gameStopped, IReadOnlyList<SessionGame>? survivors) TerminateProcesses(
-        TestSession session, bool terminateGame, string? executable)
+        TestSession session, bool terminateGame, bool stopDaemon, string? executable)
     {
         // 順序很重要：必須先讓遊戲退出，才能移除連結。
         // RimWorld 執行中會透過這些連結載入 Mod 組件，此時刪除 reparse point
@@ -427,8 +567,11 @@ public sealed class TestCycleService(
             }
         }
 
-        var daemonStopped = session.DaemonPid is { } daemonPid
-            && processes.Terminate(daemonPid, session.DaemonStartUtc);
+        // daemon 由所有場次共用，誰啟動的不重要：最後一個存活場次停止時依自述檔停它。
+        // 自述檔帶啟動時間，防 PID 重用誤殺無關行程。
+        var daemonStopped = stopDaemon
+            && daemonRecords.Read() is { } daemon
+            && processes.Terminate(daemon.Pid, daemon.StartTimeUtc);
 
         return (daemonStopped, gameStopped, survivors);
     }

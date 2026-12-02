@@ -65,6 +65,16 @@ public sealed class StoreDirectories
 
     public string TestSaveDataDirectory => Path.Combine(DataHome, "test-savedata");
 
+    /// <summary>各測試場次的狀態目錄，一個 run_id 一個子目錄。</summary>
+    public string SessionsDirectory => Path.Combine(DataHome, "sessions");
+
+    /// <summary>
+    /// 某個場次專屬的目錄配置：DataHome 換成 sessions/&lt;runId&gt;，
+    /// 於是場次狀態、診斷、遊戲狀態與 bridge token 各場分開，
+    /// 而那些 store 不必知道有多個場次。
+    /// </summary>
+    public StoreDirectories ForSession(string runId) => new(Path.Combine(_dataRoot, "sessions", runId), _cacheRoot);
+
     public string IndexDirectory => Path.Combine(CacheHome, "index");
 
     public string IndexDatabaseFile => Path.Combine(IndexDirectory, "index.sqlite3");

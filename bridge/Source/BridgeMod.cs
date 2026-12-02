@@ -19,9 +19,20 @@ namespace RimWorldModMcp.Bridge
         {
             var token = Environment.GetEnvironmentVariable("RIMWORLD_MOD_MCP_BRIDGE_TOKEN");
             if (string.IsNullOrWhiteSpace(token)) return;
+
+            // 越早越好：換檔之前 MCP server 不會啟動下一個測試場次。
+            var redirectError = PlayerLogRedirect.TryRedirect();
+
             Diagnostics.Configure(token, Environment.GetEnvironmentVariable("RIMWORLD_MOD_MCP_BRIDGE_PORT"));
             new Harmony("rimworldmodmcp.bridge").PatchAll(Assembly.GetExecutingAssembly());
             Diagnostics.Send("diagnostic", "RimWorld MCP Bridge connected", "Bridge initialised.");
+
+            if (redirectError != null)
+            {
+                // 換檔失敗時這一場會一直寫共用的 Player.log，其他測試場次因此無法啟動；必須讓 agent 看到原因。
+                Diagnostics.Send("warning", "Player.log redirect failed: " + redirectError,
+                    "The game keeps writing the shared Player.log, so other test sessions cannot start until this one stops.");
+            }
 
             // loaded_mods 延後到載入流程結束才送。建構式執行當下 Mod 仍在
             // 逐一建構中，RunningModsListForReading 可能還不完整。

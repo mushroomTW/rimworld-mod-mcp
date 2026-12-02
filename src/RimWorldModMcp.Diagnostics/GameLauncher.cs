@@ -83,16 +83,17 @@ public sealed class GameLauncher(RimWorldLocator locator, IProcessHost processes
         return arguments;
     }
 
-    /// <summary>是否有任何同名的 RimWorld 行程在執行（含使用者自己開的）。</summary>
+    /// <summary>所有同名 RimWorld 行程的 PID（含使用者自己開的與測試場次的）。</summary>
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "DI instance service method")]
     [System.Diagnostics.CodeAnalysis.SuppressMessage("CodeSmell", "S2325:Methods that don't access instance data should be 'static'", Justification = "DI instance service method")]
-    public bool IsGameRunning(string executable)
+    public IReadOnlyList<int> RunningGamePids(string executable)
     {
         var name = Path.GetFileNameWithoutExtension(executable);
 
         try
         {
             var found = Process.GetProcessesByName(name);
+            var pids = found.Select(process => process.Id).ToList();
 
             // 回傳的每個 Process 都持有 handle，不 Dispose 會逐次洩漏。
             foreach (var process in found)
@@ -100,11 +101,11 @@ public sealed class GameLauncher(RimWorldLocator locator, IProcessHost processes
                 process.Dispose();
             }
 
-            return found.Length > 0;
+            return pids;
         }
         catch (InvalidOperationException)
         {
-            return false;
+            return [];
         }
     }
 

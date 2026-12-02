@@ -69,13 +69,55 @@ public sealed partial class PlayerLogTailer(TestSessionStore sessions, Diagnosti
                 offsets.Clear();
             }
 
-            if (session.State != "running" || string.IsNullOrEmpty(session.PlayerLog) || !File.Exists(session.PlayerLog))
+            if (session.State != "running")
             {
                 continue;
             }
 
-            ReadNewLines(session, offsets);
+            var effective = WithEffectiveLog(session, offsets);
+
+            if (string.IsNullOrEmpty(effective.PlayerLog) || !File.Exists(effective.PlayerLog))
+            {
+                continue;
+            }
+
+            ReadNewLines(effective, offsets);
         }
+    }
+
+    /// <summary>Bridge 把 Waylith 的 log 換到場次存檔目錄後的檔名（見 Bridge 的 PlayerLogRedirect）。</summary>
+    public static string RedirectedLogPath(string saveData) => Path.Combine(saveData, "Player.log");
+
+    /// <summary>
+    /// 場次此刻該讀的 log。共用的 Player.log 同時只能有一個遊戲寫，Bridge 載入後會把本場次的
+    /// log 換到存檔目錄底下的專屬檔案，並先把共用檔已有的內容原樣複製過去。
+    ///
+    /// <para>
+    /// 換檔前讀共用檔：Bridge 沒能載入（遊戲在載入 Mod 前就崩潰）時，錯誤只在那裡。
+    /// 換檔後專屬檔的開頭就是共用檔的同一段位元組，所以從共用檔已讀到的位置接著讀，
+    /// 不重複記錄同一批診斷。
+    /// </para>
+    /// </summary>
+    internal static TestSession WithEffectiveLog(TestSession session, Dictionary<string, long> offsets)
+    {
+        if (session.SaveData is null)
+        {
+            return session;
+        }
+
+        var redirected = RedirectedLogPath(session.SaveData);
+
+        if (!File.Exists(redirected))
+        {
+            return session;
+        }
+
+        if (!offsets.ContainsKey(redirected))
+        {
+            offsets[redirected] = session.PlayerLog is not null && offsets.TryGetValue(session.PlayerLog, out var consumed) ? consumed : 0;
+        }
+
+        return session with { PlayerLog = redirected };
     }
 
     /// <summary>

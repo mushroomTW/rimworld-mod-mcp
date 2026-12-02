@@ -160,9 +160,11 @@ macOS 與 Linux 改填下載檔案的絕對路徑。若從原始碼安裝為 dot
 
 | 工具 | 用途 |
 | --- | --- |
-| `run_test_cycle` | 在隔離環境啟動 RimWorld 測試 Mod。遊戲內手感（時間流速、渲染顯示）這類靜態分析測不到的驗收正是它的主場。 |
+| `run_test_cycle` | 在隔離環境啟動 RimWorld 測試 Mod。遊戲內手感（時間流速、渲染顯示）這類靜態分析測不到的驗收正是它的主場。可以同時跑多個場次，各有自己的 `run_id`。 |
 | `test_status` | 目前場次的狀態：Bridge 與 daemon 是否正常，以及 `game`——Bridge 最後回報的遊戲內狀態（`program_state` Entry／MapInitializing／Playing、`map_loaded`、`tick`、`paused`、`time_speed`、`loading`、`open_windows`、`colonists`、`age_ms`）。傳 `wait_for_state=Playing` 可以一直等到地圖載入完成。 |
 | `stop_test` | 停止場次並清理，需要 `confirm: true`。 |
+
+`test_status`、`stop_test`、`list_test_diagnostics` 可以帶選填的 `run_id`。省略時用本 MCP server 啟動、仍在進行的唯一場次（或 server 重啟前留下的場次，再不然就是本 server 最近一次的場次）；符合的不只一個時會要求指定 `run_id`。
 | `list_test_diagnostics` | 列出收集到的錯誤與警告。輪詢時帶 `since_at`（上一次的 `latest_at`）與 `wait_seconds` 做 long-poll，只拿新的而不是整份重讀。要完整堆疊時調高 `max_text_length`。 |
 
 ## 索引的三個層次
@@ -184,8 +186,9 @@ macOS 與 Linux 改填下載檔案的絕對路徑。若從原始碼安裝為 dot
 - Mods 目錄下建立臨時連結指向工作區，不複製檔案，所以改動立即生效。Windows 用 junction（不需要管理員權限），macOS 與 Linux 用 symbolic link。
 - `run_test_cycle` 預設加上 `-NoWindow -NoCrashDialog`（RimWorld 1.7），不顯示遊戲視窗但照常渲染，所以可以截圖；Bridge 照常回報狀態與錯誤。要看到視窗時傳 `no_window=false`。
 - 預設靜音：隔離場次的 `Prefs.xml` 複本會把所有音量設為 0（不影響你自己的檔案）。需要已存在 `Prefs.xml`，沒有時遊戲用預設音量。要聽聲音時傳 `mute=false`。
-- 遊戲已在執行時拒絕開始測試——那會干擾使用者自己的存檔。
-- 停止場次會移除連結、終止 daemon、清理暫存存檔；**連結的移除永遠不會遞迴進目標，使用者的 Mod 原始碼不受影響**。
+- 有不是 `run_test_cycle` 開的 RimWorld 在執行時拒絕開始測試——那會干擾使用者自己的存檔。
+- 多個測試場次可以同時進行（不同 agent 或不同 MCP client）。每個場次的狀態、診斷與遊戲狀態都以 `run_id` 分開保存。新啟動的遊戲會清空共用的 `Player.log`，所以 Bridge 載入後會把自己遊戲的 log 換到場次存檔目錄底下的 `Player.log`；新場次因此會等到所有進行中的遊戲都換好 log 才啟動（最多約 40 秒）。Bridge 不可用的場次會一直寫共用的 log，它停止前其他場次無法啟動。同一個 packageId 不能同時從兩個不同的資料夾測試。
+- 停止場次會移除它的連結（其他進行中場次還在用的保留）、清理暫存存檔，沒有其他場次在跑時才終止 daemon；**連結的移除永遠不會遞迴進目標，使用者的 Mod 原始碼不受影響**。
 
 ### 測試期間 agent 看得到什麼
 

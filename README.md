@@ -160,9 +160,11 @@ The tool set deliberately covers only what an AI coding agent cannot do on its o
 
 | Tool | Purpose |
 | --- | --- |
-| `run_test_cycle` | Launch RimWorld in an isolated session to test a mod. Use it for in-game acceptance (time-speed feel, rendering) that static analysis cannot cover. |
+| `run_test_cycle` | Launch RimWorld in an isolated session to test a mod. Use it for in-game acceptance (time-speed feel, rendering) that static analysis cannot cover. Several sessions can run at once, each with its own `run_id`. |
 | `test_status` | Current session state: whether the bridge and daemon are healthy, and `game`, the in-game state the bridge last reported (`program_state` Entry/MapInitializing/Playing, `map_loaded`, `tick`, `paused`, `time_speed`, `loading`, `open_windows`, `colonists`, `age_ms`). Pass `wait_for_state=Playing` to block until the map is up. |
 | `stop_test` | Stop the session and clean up; requires `confirm: true`. |
+
+`test_status`, `stop_test`, and `list_test_diagnostics` take an optional `run_id`. Without it they use the only active session started from this server (or the one a restarted server left behind, else this server's latest); when several qualify, they ask for `run_id`.
 | `list_test_diagnostics` | List collected errors and warnings. Poll with `since_at` (the previous `latest_at`) and `wait_seconds` to long-poll for new entries instead of re-reading the list. Raise `max_text_length` for a full stack trace. |
 
 ## The three indexing tiers
@@ -184,8 +186,9 @@ Once tier 1 completes, Def search, symbol lookup, inheritance chains, and `read_
 - Temporary links in the Mods folder point at your workspace, so edits take effect without copying files. Windows uses junctions (no administrator rights needed); macOS and Linux use symbolic links.
 - By default `run_test_cycle` adds `-NoWindow -NoCrashDialog` (RimWorld 1.7): the game window stays hidden but the game still renders, so screenshots work. The bridge still reports state and errors. Pass `no_window=false` to show the window.
 - By default the session is muted: the isolated copy of `Prefs.xml` gets all volume settings set to 0 (your own file is untouched). This needs an existing `Prefs.xml`; without one the game starts at its default volume. Pass `mute=false` to hear audio.
-- Starting a test is refused while the game is already running — it would interfere with your own save.
-- Stopping a session removes the links, terminates the daemon, and cleans up the temporary save data. **Link removal never recurses into the target, so your mod source is never touched.**
+- Starting a test is refused while a RimWorld instance not started by `run_test_cycle` is running — it would interfere with your own save.
+- Several test sessions can run at the same time (from different agents or MCP clients). Each keeps its own state, diagnostics, and game state under its `run_id`. Once loaded, the bridge moves its game's log from the shared `Player.log` to `Player.log` in the session's save directory, because a newly started game wipes the shared file; a new session therefore waits (up to about 40 seconds) until every running game has moved its log. A session whose bridge is unavailable keeps the shared log, and other sessions cannot start until it stops. Testing the same packageId from two different folders at once is refused.
+- Stopping a session removes its links (links still used by another running session stay), cleans up its temporary save data, and terminates the daemon once no other session is running. **Link removal never recurses into the target, so your mod source is never touched.**
 
 ### What the agent can see during a test
 

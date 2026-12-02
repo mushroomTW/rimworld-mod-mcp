@@ -5,7 +5,10 @@ namespace RimWorldModMcp.Server.Tests;
 /// <summary>測試工具回傳給 agent 的形狀：以 daemon 寫進 store 的資料為輸入，經完整的 MCP 管線讀出。</summary>
 public sealed class TestCycleToolTests
 {
+    private const string RunId = "1700000000-0123abcd";
+
     private McpServerFixture _server = null!;
+    private TestSessionRegistry _registry = null!;
     private DiagnosticStore _diagnostics = null!;
     private GameStateStore _gameState = null!;
 
@@ -13,8 +16,12 @@ public sealed class TestCycleToolTests
     public async Task SetUp()
     {
         _server = await McpServerFixture.StartAsync();
-        _diagnostics = new DiagnosticStore(_server.Store);
-        _gameState = new GameStateStore(_server.Store);
+        _registry = new TestSessionRegistry(_server.Store);
+
+        // 沒有擁有者的進行中場次：省略 run_id 時工具會接手它（等同 MCP server 重啟後留下的場次）。
+        _registry.Sessions(RunId).Write(new TestSession { State = "running", RunId = RunId });
+        _diagnostics = _registry.Diagnostics(RunId);
+        _gameState = _registry.GameState(RunId);
     }
 
     [TearDown]
@@ -28,10 +35,56 @@ public sealed class TestCycleToolTests
     [Test]
     public async Task StatusIsIdleWithoutGameStateOnAFreshStore()
     {
+        _registry.Delete(RunId);
+
         var status = await _server.CallAsync("test_status");
 
         Assert.Equal("idle", status.GetProperty("state").GetString());
         Assert.False(status.TryGetProperty("game", out _));
+
+        var diagnostics = await _server.CallAsync("list_test_diagnostics");
+        Assert.Equal(0, diagnostics.GetProperty("count").GetInt32());
+    }
+
+    /// <summary>同時有多個場次時，run_id 選出要看的那一場，各場的診斷與遊戲狀態互不混雜。</summary>
+    [Test]
+    public async Task RunIdSelectsOneOfSeveralSessions()
+    {
+        const string otherRun = "1700000001-89abcdef";
+        _registry.Sessions(otherRun).Write(new TestSession { State = "running", RunId = otherRun });
+        _registry.GameState(otherRun).Write(new GameStateRecord { ProgramState = "Playing", At = Now() });
+        _registry.Diagnostics(otherRun).Add("error", "other", "other", "bridge", otherRun);
+        _gameState.Write(new GameStateRecord { ProgramState = "Entry", At = Now() });
+
+        var status = await _server.CallAsync("test_status", Args(("run_id", otherRun)));
+        Assert.Equal(otherRun, status.GetProperty("run_id").GetString());
+        Assert.Equal("Playing", status.GetProperty("game").GetProperty("program_state").GetString());
+
+        var mine = await _server.CallAsync("list_test_diagnostics", Args(("run_id", RunId)));
+        Assert.Equal(0, mine.GetProperty("count").GetInt32());
+
+        var other = await _server.CallAsync("list_test_diagnostics", Args(("run_id", otherRun)));
+        Assert.Equal("other", other.GetProperty("results")[0].GetProperty("first_line").GetString());
+    }
+
+    /// <summary>省略 run_id 而候選不只一個時不替呼叫端猜，要求指定。</summary>
+    [Test]
+    public async Task OmittedRunIdIsRejectedWhenSeveralSessionsQualify()
+    {
+        const string otherRun = "1700000001-89abcdef";
+        _registry.Sessions(otherRun).Write(new TestSession { State = "running", RunId = otherRun });
+
+        var error = (await Assert.ThrowsAsync<InvalidOperationException>(() => _server.CallAsync("test_status"))).Message;
+
+        Assert.Contains("pass run_id", error, StringComparison.Ordinal);
+    }
+
+    [Test]
+    public async Task UnknownRunIdIsAnError()
+    {
+        var error = (await Assert.ThrowsAsync<InvalidOperationException>(() => _server.CallAsync("test_status", Args(("run_id", "1700000002-00000000"))))).Message;
+
+        Assert.Contains("No test session", error, StringComparison.Ordinal);
     }
 
     [Test]

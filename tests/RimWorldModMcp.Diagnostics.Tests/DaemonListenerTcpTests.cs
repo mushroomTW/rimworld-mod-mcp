@@ -16,8 +16,11 @@ public sealed class DaemonListenerTcpTests : IDisposable
 {
     private const string Token = "tcp-test-token";
 
+    private const string RunId = "1700000000-0123abcd";
+
     private readonly string _root;
     private readonly StoreDirectories _store;
+    private readonly TestSessionRegistry _registry;
     private readonly DiagnosticStore _diagnostics;
     private readonly DaemonRecordStore _records;
     private readonly DaemonListener _listener;
@@ -27,21 +30,15 @@ public sealed class DaemonListenerTcpTests : IDisposable
     {
         _root = Path.Combine(Path.GetTempPath(), "rwmm-tcp-" + Guid.NewGuid().ToString("n")[..12]);
         _store = new StoreDirectories(Path.Combine(_root, "data"), Path.Combine(_root, "cache"));
-        _diagnostics = new DiagnosticStore(_store);
+        _registry = new TestSessionRegistry(_store);
+        _diagnostics = _registry.Diagnostics(RunId);
         _records = new DaemonRecordStore(_store);
 
         _port = FreeLoopbackPort();
 
-        Directory.CreateDirectory(Path.GetDirectoryName(_store.BridgeTokenFile)!);
-        File.WriteAllText(_store.BridgeTokenFile, Token);
+        File.WriteAllText(_registry.BridgeTokenFile(RunId), Token);
 
-        _listener = new DaemonListener(
-            _store,
-            _port,
-            _diagnostics,
-            new TestSessionStore(_store),
-            _records,
-            new GameStateStore(_store));
+        _listener = new DaemonListener(_port, _registry, _records);
     }
 
     public void Dispose()
@@ -81,7 +78,7 @@ public sealed class DaemonListenerTcpTests : IDisposable
     {
         // 逾時是「閒置」逾時：只要持續有資料進來，連線活得比逾時長也不該被切。
         var idle = TimeSpan.FromMilliseconds(400);
-        var listener = new DaemonListener(_store, _port, _diagnostics, new TestSessionStore(_store), _records, new GameStateStore(_store), idle);
+        var listener = new DaemonListener(_port, _registry, _records, idle);
 
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var running = listener.RunAsync(cancellation.Token);
@@ -141,7 +138,7 @@ public sealed class DaemonListenerTcpTests : IDisposable
     public async Task SlowProcessingDoesNotCountAsIdle()
     {
         var idle = TimeSpan.FromMilliseconds(300);
-        var listener = new DaemonListener(_store, _port, _diagnostics, new TestSessionStore(_store), _records, new GameStateStore(_store), idle);
+        var listener = new DaemonListener(_port, _registry, _records, idle);
 
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var running = listener.RunAsync(cancellation.Token);
@@ -157,7 +154,7 @@ public sealed class DaemonListenerTcpTests : IDisposable
             await client.ConnectAsync(IPAddress.Loopback, _port, cancellation.Token);
             var stream = client.GetStream();
 
-            using (new FileStream(_store.DiagnosticsFile + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            using (new FileStream(_store.ForSession(RunId).DiagnosticsFile + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
             {
                 await stream.WriteAsync(Encoding.UTF8.GetBytes(ValidLine("slow") + "\n"), cancellation.Token);
                 await Task.Delay(idle * 2, cancellation.Token);
@@ -194,7 +191,7 @@ public sealed class DaemonListenerTcpTests : IDisposable
     public async Task IdleConnectionIsClosedAfterTimeout()
     {
         var idle = TimeSpan.FromMilliseconds(300);
-        var listener = new DaemonListener(_store, _port, _diagnostics, new TestSessionStore(_store), _records, new GameStateStore(_store), idle);
+        var listener = new DaemonListener(_port, _registry, _records, idle);
 
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var running = listener.RunAsync(cancellation.Token);

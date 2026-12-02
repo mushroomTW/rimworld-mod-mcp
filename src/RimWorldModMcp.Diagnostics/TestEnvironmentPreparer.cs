@@ -10,6 +10,7 @@ namespace RimWorldModMcp.Diagnostics;
 public sealed record PreparedEnvironment(
     string SaveData,
     IReadOnlyList<TestLink> Links,
+    IReadOnlyList<TestLink> CreatedLinks,
     IReadOnlyList<string> ActiveMods,
     BridgeState Bridge);
 
@@ -48,14 +49,41 @@ public sealed class TestEnvironmentPreparer(
         RimWorldPaths paths,
         IReadOnlyList<string> orderedActiveMods,
         string token,
+        string tokenFile,
         SeedConfigFiles seedConfig,
+        IReadOnlyCollection<string> liveSaveData,
         bool mute = true)
     {
+        // usedLinks 是本場次用到的全部連結；createdLinks 只含這次新建的。
+        // 同一個目標的連結可能是其他進行中場次建的（共用的 Bridge、同一個 Mod），
+        // 回滾只能拆自己建的，否則會拆掉別場正在用的連結。
+        var usedLinks = new List<TestLink>();
         var createdLinks = new List<TestLink>();
+
+        void Link(string linkPath, string target)
+        {
+            var existed = DirectoryLink.IsOwnedLink(linkPath, target);
+
+            if (!existed && DirectoryLink.HasOwnedPrefix(linkPath) && Directory.Exists(linkPath))
+            {
+                // 已結束場次的連結在啟動前就清掉了，留下來的是進行中場次在用的。
+                throw new InvalidOperationException(
+                    $"{linkPath} already links to another folder: a running test session is testing the same mod from a different path. "
+                    + "RimWorld loads only one mod per packageId; stop that session first.");
+            }
+
+            DirectoryLink.EnsureLink(linkPath, target);
+            usedLinks.Add(new TestLink(linkPath, target));
+
+            if (!existed)
+            {
+                createdLinks.Add(new TestLink(linkPath, target));
+            }
+        }
 
         try
         {
-            CleanupOldSaveData();
+            CleanupOldSaveData(liveSaveData);
 
             var saveData = Path.Combine(store.TestSaveDataDirectory, runId);
             var configDirectory = Path.Combine(saveData, "Config");
@@ -72,9 +100,8 @@ public sealed class TestEnvironmentPreparer(
             else
             {
                 testFolderName = DirectoryLink.LinkPrefix + "Test-" + packageId;
-                var testLink = Path.Combine(paths.ModsDir!, testFolderName);
-                DirectoryLink.EnsureLink(testLink, modPath);
-                createdLinks.Add(new TestLink(testLink, modPath));
+                // 另一個進行中的場次從別的路徑測同一個 packageId 時，EnsureLink 會拒絕覆寫它的連結。
+                Link(Path.Combine(paths.ModsDir!, testFolderName), modPath);
             }
 
             var bridgeSource = BridgeDirectory();
@@ -89,9 +116,7 @@ public sealed class TestEnvironmentPreparer(
 
                 if (build is { Success: true, ModDirectory: not null })
                 {
-                    var bridgeLink = Path.Combine(paths.ModsDir!, DirectoryLink.LinkPrefix + "Bridge");
-                    DirectoryLink.EnsureLink(bridgeLink, build.ModDirectory);
-                    createdLinks.Add(new TestLink(bridgeLink, build.ModDirectory));
+                    Link(Path.Combine(paths.ModsDir!, DirectoryLink.LinkPrefix + "Bridge"), build.ModDirectory);
 
                     activeMods.Add(BridgePackageId);
                     bridgeState = new BridgeState { State = "active", PackageId = BridgePackageId, Origin = build.Origin };
@@ -107,15 +132,15 @@ public sealed class TestEnvironmentPreparer(
             CopyPrefs(configDirectory, paths.PrefsXml);
             SeedConfig(configDirectory, seedConfig, testFolderName);
             ApplyTestPrefs(configDirectory, mute);
-            WriteBridgeToken(token);
+            WriteBridgeToken(tokenFile, token);
 
-            return new PreparedEnvironment(saveData, createdLinks, activeMods, bridgeState);
+            return new PreparedEnvironment(saveData, usedLinks, createdLinks, activeMods, bridgeState);
         }
         catch
         {
             // 佈置到一半失敗：使用者的 Mods 目錄不能留下指向工作區的孤兒連結。
             RemoveLinks(createdLinks);
-            DeleteBridgeToken();
+            DeleteBridgeToken(tokenFile);
             throw;
         }
     }
@@ -149,15 +174,15 @@ public sealed class TestEnvironmentPreparer(
     }
 
     /// <summary>寫入一次性 bridge token；在 Unix 上限制為僅擁有者可讀寫。</summary>
-    private void WriteBridgeToken(string token)
+    private static void WriteBridgeToken(string tokenFile, string token)
     {
-        File.WriteAllText(store.BridgeTokenFile, token, new UTF8Encoding(false));
+        File.WriteAllText(tokenFile, token, new UTF8Encoding(false));
 
         if (!OperatingSystem.IsWindows())
         {
             // Linux 的 ~/.local/share 預設 umask 下檔案是 0644，同機其他使用者
             // 可讀——而這個 token 授權整條 loopback 診斷通道。
-            File.SetUnixFileMode(store.BridgeTokenFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.SetUnixFileMode(tokenFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
     }
 
@@ -166,15 +191,15 @@ public sealed class TestEnvironmentPreparer(
     /// 都能在 daemon 存活期間持續灌入「診斷」——那些文字最終會進到
     /// LLM 呼叫端的 context，等於一條 prompt injection 投遞管道。
     /// </summary>
-    public void DeleteBridgeToken()
+    public static void DeleteBridgeToken(string tokenFile)
     {
         try
         {
-            File.Delete(store.BridgeTokenFile);
+            File.Delete(tokenFile);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            // 刪不掉時 daemon 端的驗證仍以檔案內容為準，下一場次會覆寫它。
+            // 刪不掉時，下一次 stop_test 或清理場次目錄時會再處理。
         }
     }
 
@@ -408,8 +433,8 @@ public sealed class TestEnvironmentPreparer(
         return parent is not null && string.Equals(parent, mods, PathText.Comparison);
     }
 
-    /// <summary>清掉先前場次留下的暫存存檔目錄，避免無限累積。</summary>
-    private void CleanupOldSaveData()
+    /// <summary>清掉先前場次留下的暫存存檔目錄，避免無限累積。進行中場次的目錄不能碰。</summary>
+    private void CleanupOldSaveData(IReadOnlyCollection<string> liveSaveData)
     {
         var root = store.TestSaveDataDirectory;
 
@@ -418,8 +443,17 @@ public sealed class TestEnvironmentPreparer(
             return;
         }
 
+        var live = new HashSet<string>(
+            liveSaveData.Select(path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path))),
+            StringComparer.FromComparison(PathText.Comparison));
+
         foreach (var directory in Directory.GetDirectories(root))
         {
+            if (live.Contains(Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory))))
+            {
+                continue;
+            }
+
             try
             {
                 Directory.Delete(directory, recursive: true);

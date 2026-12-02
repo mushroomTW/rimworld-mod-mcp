@@ -58,9 +58,8 @@ static async Task<int> RunDaemon()
 {
     var store = new StoreDirectories();
     var locator = new RimWorldLocator();
-    var sessions = new TestSessionStore(store);
     var records = new DaemonRecordStore(store);
-    var listener = new DaemonListener(store, locator.BridgePort(), new DiagnosticStore(store), sessions, records, new GameStateStore(store));
+    var listener = new DaemonListener(locator.BridgePort(), new TestSessionRegistry(store), records);
 
     using var cancellation = new CancellationTokenSource();
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
@@ -111,7 +110,7 @@ static async Task<int> RunStdioAsync(string[] args, CancellationToken cancellati
                 1. rimworld_status first; if unsupported is set an older RimWorld is installed, so tell the user this tool supports RimWorld 1.7 only and ask them to update the game; if index.busy=true another writer holds the index database, so retry shortly. A stale or corrupt index is rebuilt automatically by the next query tool call (seconds); the source full-text layer then continues in the background. index.source_index tells whether the source full-text layer is running, failed (error), or done.
                 2. Research the game: search_defs -> read_def for Core/DLC XML; read_symbol / list_symbols / find_descendants for the C# API (zero hits return suggestions); search_source for regex over decompiled code (indexing=true means retry shortly); find_def_usages for where a Def is referenced in XML and in C# via XxxDefOf; read_source_file to page a whole file.
                 3. Analyze an installed mod (Workshop or local, including DLL-only mods): list_installed_mods(package_id=<name fragment>, include_details=true) resolves packageId, path, dependencies and versions; search_source(package_id, e.g. pattern=HarmonyPatch for its patches) starts decompiling and indexing every DLL in the background; poll it until indexing=false. Then scope the same tools with assembly=mod:<packageId>: list_symbols(parent="") for its namespaces, read_symbol(include_body=true) for one member, read_source_file to page through a whole file. find_descendants lists mod types whose direct base is the given game type. A mod's own XML Defs are not indexed: read them from its path; find_def_usages(package_id) scans them on demand.
-                4. Test: run_test_cycle launches the game in an isolated session (companion_mods enables installed mods alongside, e.g. the mod you are patching); test_status(wait_for_state=Playing) blocks until the map is up and reports in-game state (paused, loading, open_windows); poll list_test_diagnostics with since_at=latest_at and wait_seconds>0 (raise max_text_length for a full stack trace); stop_test(confirm=true) when done.
+                4. Test: run_test_cycle launches the game in an isolated session (companion_mods enables installed mods alongside, e.g. the mod you are patching); test_status(wait_for_state=Playing) blocks until the map is up and reports in-game state (paused, loading, open_windows); poll list_test_diagnostics with since_at=latest_at and wait_seconds>0 (raise max_text_length for a full stack trace); stop_test(confirm=true) when done. Several sessions can run at once: if you share this server with other agents, pass the run_id from run_test_cycle to test_status, list_test_diagnostics and stop_test.
                 Unknown parameters are rejected, so use only the documented names.
                 """;
         })

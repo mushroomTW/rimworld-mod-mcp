@@ -8,22 +8,24 @@ namespace RimWorldModMcp.Diagnostics.Tests;
 public sealed class DaemonListenerTests : IDisposable
 {
     private const string Token = "the-real-token";
+    private const string RunId = "1700000000-0123abcd";
 
     private readonly string _root;
     private readonly StoreDirectories _store;
+    private readonly TestSessionRegistry _registry;
     private readonly DiagnosticStore _diagnostics;
-    private readonly GameStateStore _gameState;
     private readonly DaemonListener _listener;
 
     public DaemonListenerTests()
     {
         _root = Path.Combine(Path.GetTempPath(), "rwmm-daemon-" + Guid.NewGuid().ToString("n")[..12]);
         _store = new StoreDirectories(Path.Combine(_root, "data"), Path.Combine(_root, "cache"));
-        _diagnostics = new DiagnosticStore(_store);
+        _registry = new TestSessionRegistry(_store);
 
-        var sessions = new TestSessionStore(_store);
-        _gameState = new GameStateStore(_store);
-        _listener = new DaemonListener(_store, RimWorldLocator.DefaultBridgePort, _diagnostics, sessions, new DaemonRecordStore(_store), _gameState);
+        // 進行中的場次持有 token：daemon 靠它認出連線屬於哪個場次。
+        File.WriteAllText(_registry.BridgeTokenFile(RunId), Token);
+        _diagnostics = _registry.Diagnostics(RunId);
+        _listener = new DaemonListener(RimWorldLocator.DefaultBridgePort, _registry, new DaemonRecordStore(_store));
     }
 
     public void Dispose()
@@ -49,7 +51,7 @@ public sealed class DaemonListenerTests : IDisposable
     [Test]
     public void ValidLineIsAccepted()
     {
-        _listener.Accept(Line("error", Token, "NullReferenceException"), Token);
+        _listener.Accept(Line("error", Token, "NullReferenceException"), null);
 
         var records = _diagnostics.Read();
         Assert.Single(records);
@@ -64,7 +66,7 @@ public sealed class DaemonListenerTests : IDisposable
     [Test]
     public void WrongTokenIsRejected()
     {
-        _listener.Accept(Line("error", "forged-token", "boom"), Token);
+        _listener.Accept(Line("error", "forged-token", "boom"), null);
 
         Assert.Empty(_diagnostics.Read());
     }
@@ -73,16 +75,46 @@ public sealed class DaemonListenerTests : IDisposable
     [Test]
     public void MissingExpectedTokenRejectsEverything()
     {
-        _listener.Accept(Line("error", Token, "boom"), null);
-        _listener.Accept(Line("error", Token, "boom"), string.Empty);
+        File.Delete(_registry.BridgeTokenFile(RunId));
 
+        Assert.Null(_listener.Accept(Line("error", Token, "boom"), null));
         Assert.Empty(_diagnostics.Read());
+    }
+
+    /// <summary>同時進行的場次各自收自己的診斷：連線依第一行的 token 綁定場次。</summary>
+    [Test]
+    public void EachTokenFeedsItsOwnSession()
+    {
+        const string otherRun = "1700000001-89abcdef";
+        File.WriteAllText(_registry.BridgeTokenFile(otherRun), "other-token");
+
+        var first = _listener.Accept(Line("error", Token, "from first"), null);
+        var second = _listener.Accept(Line("error", "other-token", "from second"), null);
+
+        Assert.Equal(RunId, first!.RunId);
+        Assert.Equal(otherRun, second!.RunId);
+        Assert.Equal("from first", Assert.Single(_diagnostics.Read()).Text);
+        Assert.Equal("from second", Assert.Single(_registry.Diagnostics(otherRun).Read()).Text);
+    }
+
+    /// <summary>綁定後的連線改送別場的 token 一律丟棄，不能借一條連線寫進另一個場次。</summary>
+    [Test]
+    public void BoundConnectionRejectsAnotherSessionsToken()
+    {
+        const string otherRun = "1700000001-89abcdef";
+        File.WriteAllText(_registry.BridgeTokenFile(otherRun), "other-token");
+
+        var binding = _listener.Accept(Line("error", Token, "first"), null);
+        binding = _listener.Accept(Line("error", "other-token", "smuggled"), binding);
+
+        Assert.Equal(RunId, binding!.RunId);
+        Assert.Empty(_registry.Diagnostics(otherRun).Read());
     }
 
     [Test]
     public void UnknownTypeIsIgnored()
     {
-        _listener.Accept(Line("shutdown_computer", Token, "nope"), Token);
+        _listener.Accept(Line("shutdown_computer", Token, "nope"), null);
 
         Assert.Empty(_diagnostics.Read());
     }
@@ -95,7 +127,7 @@ public sealed class DaemonListenerTests : IDisposable
     [TestCase("{}")]
     public void MalformedLinesAreIgnoredWithoutThrowing(string line)
     {
-        _listener.Accept(line, Token);
+        _listener.Accept(line, null);
 
         Assert.Empty(_diagnostics.Read());
     }
@@ -111,9 +143,9 @@ public sealed class DaemonListenerTests : IDisposable
     [Test]
     public void TokenNeverReachesStorage()
     {
-        _listener.Accept(Line("error", Token, "something failed"), Token);
+        _listener.Accept(Line("error", Token, "something failed"), null);
 
-        var raw = File.ReadAllText(_store.DiagnosticsFile);
+        var raw = File.ReadAllText(_store.ForSession(RunId).DiagnosticsFile);
 
         Assert.DoesNotContain(Token, raw, StringComparison.Ordinal);
         Assert.DoesNotContain("token", raw, StringComparison.OrdinalIgnoreCase);
@@ -124,7 +156,7 @@ public sealed class DaemonListenerTests : IDisposable
     {
         for (var i = 0; i < 5; i++)
         {
-            _listener.Accept(Line("error", Token, "same failure\n  at Verse.Thing.Tick()"), Token);
+            _listener.Accept(Line("error", Token, "same failure\n  at Verse.Thing.Tick()"), null);
         }
 
         var records = _diagnostics.Read();
@@ -140,8 +172,8 @@ public sealed class DaemonListenerTests : IDisposable
     [Test]
     public void SameStackIsTreatedAsOneDiagnostic()
     {
-        _listener.Accept(Line("error", Token, "tick 100 failed\n  at Verse.Thing.Tick()"), Token);
-        _listener.Accept(Line("error", Token, "tick 250 failed\n  at Verse.Thing.Tick()"), Token);
+        _listener.Accept(Line("error", Token, "tick 100 failed\n  at Verse.Thing.Tick()"), null);
+        _listener.Accept(Line("error", Token, "tick 250 failed\n  at Verse.Thing.Tick()"), null);
 
         var records = _diagnostics.Read();
 
@@ -152,8 +184,8 @@ public sealed class DaemonListenerTests : IDisposable
     [Test]
     public void DifferentTypesAreSeparateDiagnostics()
     {
-        _listener.Accept(Line("error", Token, "same text"), Token);
-        _listener.Accept(Line("warning", Token, "same text"), Token);
+        _listener.Accept(Line("error", Token, "same text"), null);
+        _listener.Accept(Line("warning", Token, "same text"), null);
 
         Assert.Equal(2, _diagnostics.Read().Count);
     }
@@ -163,7 +195,7 @@ public sealed class DaemonListenerTests : IDisposable
     {
         for (var i = 0; i < 250; i++)
         {
-            _listener.Accept(Line("error", Token, $"failure number {i}"), Token);
+            _listener.Accept(Line("error", Token, $"failure number {i}"), null);
         }
 
         Assert.Equal(200, _diagnostics.Read().Count);
@@ -173,7 +205,7 @@ public sealed class DaemonListenerTests : IDisposable
     public void ControlCharactersSurviveTheRoundTrip()
     {
         var text = "tab\there\nandcontrol";
-        _listener.Accept(Line("error", Token, text), Token);
+        _listener.Accept(Line("error", Token, text), null);
 
         Assert.Equal(text, _diagnostics.Read()[0].Text);
     }
@@ -194,18 +226,16 @@ public sealed class DaemonListenerTests : IDisposable
         var log = Path.Combine(_root, "Player.log");
         File.WriteAllText(log, "2026-10-13 01:29:00.100 ERROR [Verse] fallback check\n");
 
-        var sessions = new TestSessionStore(_store);
-        sessions.Write(new TestSession
+        _registry.Sessions(RunId).Write(new TestSession
         {
             State = "running",
-            RunId = "run-f02",
+            RunId = RunId,
             PlayerLog = log,
             LogOffset = 0,
             BridgePort = port,
         });
 
-        var listener = new DaemonListener(
-            _store, port, _diagnostics, sessions, new DaemonRecordStore(_store), _gameState);
+        var listener = new DaemonListener(port, _registry, new DaemonRecordStore(_store));
 
         using var cancellation = new CancellationTokenSource();
         var running = listener.RunAsync(cancellation.Token);

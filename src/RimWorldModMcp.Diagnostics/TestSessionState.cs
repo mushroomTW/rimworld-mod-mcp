@@ -60,7 +60,7 @@ public sealed record TestSession
     [JsonPropertyName("daemon")]
     public DaemonState? Daemon { get; init; }
 
-    /// <summary>只有在本輪由自己啟動 daemon 時才有值，避免停止時誤殺別人的 daemon。</summary>
+    /// <summary>本場次啟動時由自己啟動 daemon 才有值。daemon 由所有場次共用，停止時依 daemon 自述檔處理，不看這個欄位。</summary>
     [JsonPropertyName("daemon_pid")]
     public int? DaemonPid { get; init; }
 
@@ -74,6 +74,14 @@ public sealed record TestSession
     /// <summary>遊戲行程的啟動時間。終止前比對，防 PID 重用誤殺無關行程。</summary>
     [JsonPropertyName("game_start_utc")]
     public DateTime? GameStartUtc { get; init; }
+
+    /// <summary>啟動這個場次的 MCP server 行程。省略 run_id 的工具呼叫靠它找出「自己的」場次。</summary>
+    [JsonPropertyName("owner_pid")]
+    public int? OwnerPid { get; init; }
+
+    /// <summary>擁有者行程的啟動時間，防 PID 重用把別人的場次認成自己的。</summary>
+    [JsonPropertyName("owner_start_utc")]
+    public DateTime? OwnerStartUtc { get; init; }
 
     [JsonPropertyName("previous_run")]
     public string? PreviousRun { get; init; }
@@ -151,6 +159,9 @@ public sealed class TestSessionStore(StoreDirectories store)
     public TestSession Read() => AtomicJson.Read<TestSession>(store.TestStatusFile, JsonOptions) ?? TestSession.Idle;
 
     public void Write(TestSession session) => AtomicJson.Write(store.TestStatusFile, session, JsonOptions);
+
+    /// <summary>狀態檔最後寫入時間；檔案不存在時為 DateTime.MinValue。</summary>
+    public DateTime LastWriteUtc => File.Exists(store.TestStatusFile) ? File.GetLastWriteTimeUtc(store.TestStatusFile) : DateTime.MinValue;
 }
 
 /// <summary>daemon 的自述檔，讓其他程序能認出「這個埠是我們的 daemon 佔的」。</summary>

@@ -11,12 +11,13 @@ namespace RimWorldModMcp.Server.Tools;
 [McpServerToolType]
 public sealed class TestCycleTools(
     TestCycleService testCycle,
-    DiagnosticStore diagnostics,
-    GameStateStore gameState)
+    TestSessionRegistry registry)
 {
-    // 新場次會清除舊診斷與殘留連結，且執行的 Mod 與橋接建置可能存取外部服務。
+    private const string RunIdDescription = "Test session to use: the run_id returned by run_test_cycle. Omit it to use the only active session started from this server (or the one left by a restarted server, else this server's latest). Required when this server has several active sessions.";
+
+    // 新場次會清掉已結束場次的殘留連結，且執行的 Mod 與橋接建置可能存取外部服務。
     [McpServerTool(Name = "run_test_cycle", UseStructuredContent = true, ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = true)]
-    [Description("Launch RimWorld with the given mod in an isolated save directory; the user's saves and settings stay untouched. Build C# mods first; after launch, read errors with list_test_diagnostics. Requires the game to not be running.")]
+    [Description("Launch RimWorld with the given mod in an isolated save directory; the user's saves and settings stay untouched. Build C# mods first; after launch, read errors with list_test_diagnostics. Several sessions can run at once, each with its own run_id; while another session's game is still starting, this waits up to about 40 seconds. RimWorld instances not started by run_test_cycle must be closed. Testing the same packageId from two different folders at once is refused.")]
     public TestSessionResult RunTestCycle(
         [Description("Directory of the mod to test.")]
         string path,
@@ -33,15 +34,25 @@ public sealed class TestCycleTools(
         ToResult(testCycle.Start(path, companion_mods, quicktest, seed_config, no_window, mute), game: null));
 
     [McpServerTool(Name = "test_status", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Report the current test session state: whether the bridge and diagnostics daemon are healthy, and game (the in-game state the bridge last reported: program_state Entry/MapInitializing/Playing, map_loaded, tick, paused, loading, open_windows, age_ms). game is null until the bridge reports. Pass wait_for_state to block until program_state reaches it, e.g. wait_for_state=Playing before checking for errors.")]
+    [Description("Report a test session's state: whether the bridge and diagnostics daemon are healthy, and game (the in-game state the bridge last reported: program_state Entry/MapInitializing/Playing, map_loaded, tick, paused, loading, open_windows, age_ms). game is null until the bridge reports. Pass wait_for_state to block until program_state reaches it, e.g. wait_for_state=Playing before checking for errors.")]
     public Task<TestSessionResult> TestStatus(
         [Description("Long-poll until game.program_state equals this value (Entry, MapInitializing, or Playing; case-insensitive). Returns the current state when wait_seconds elapses first.")]
         string? wait_for_state = null,
         [Description("How long wait_for_state may block, 0-50 seconds. Keep it below your client's tool-call timeout.")]
         int wait_seconds = 30,
+        [Description(RunIdDescription)]
+        string? run_id = null,
         CancellationToken cancellationToken = default) => ToolGuard.RunAsync(async () =>
     {
         var target = ToolGuard.OneOf(wait_for_state, nameof(wait_for_state), "Entry", "MapInitializing", "Playing");
+        var session = testCycle.Status(run_id);
+
+        if (session.RunId is null)
+        {
+            return ToResult(session, game: null);
+        }
+
+        var gameState = registry.GameState(session.RunId);
         var state = gameState.Read();
 
         if (target is not null)
@@ -57,19 +68,22 @@ public sealed class TestCycleTools(
             }
         }
 
-        return ToResult(testCycle.Status(), state);
+        // 狀態在等待期間可能已改變（例如被停止），回傳時重讀一次。
+        return ToResult(testCycle.Status(session.RunId), state);
     });
 
     private static bool Reached(GameStateRecord? state, string target)
         => state is not null && string.Equals(state.ProgramState, target, StringComparison.OrdinalIgnoreCase);
 
     [McpServerTool(Name = "stop_test", UseStructuredContent = true, ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
-    [Description("Stop the test session: remove temporary links, terminate the diagnostics daemon, and clean up the temporary save data.")]
+    [Description("Stop a test session: remove its temporary links (those still used by other running sessions stay), clean up its temporary save data, and terminate the diagnostics daemon once no other session is running. Its diagnostics stay readable by run_id afterwards.")]
     public TestSessionResult StopTest(
         [Description("Must be explicitly true to proceed.")]
         bool confirm = false,
         [Description("Also terminate the game process; otherwise the user closes the game themselves.")]
-        bool terminate_game = false) => ToolGuard.Run(() =>
+        bool terminate_game = false,
+        [Description(RunIdDescription)]
+        string? run_id = null) => ToolGuard.Run(() =>
     {
         if (!confirm)
         {
@@ -77,7 +91,7 @@ public sealed class TestCycleTools(
             throw new ModelContextProtocol.McpException("Stopping the test removes the links and terminates the daemon; confirm=true is required.");
         }
 
-        return ToResult(testCycle.Stop(terminate_game), game: null);
+        return ToResult(testCycle.Stop(run_id, terminate_game), game: null);
     });
 
     [McpServerTool(Name = "list_test_diagnostics", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
@@ -95,8 +109,15 @@ public sealed class TestCycleTools(
         long since_sequence = 0,
         [Description("Long-poll: when nothing matches, keep waiting up to this many seconds (0-50) for new entries before returning. Keep it below your client's tool-call timeout.")]
         int wait_seconds = 0,
+        [Description(RunIdDescription)]
+        string? run_id = null,
         CancellationToken cancellationToken = default) => ToolGuard.RunAsync(async () =>
     {
+        var session = testCycle.Status(run_id);
+
+        // 沒有任何場次時就是空清單。存取 store 會建出場次目錄，所以先擋掉。
+        var diagnostics = session.RunId is null ? null : registry.Diagnostics(session.RunId);
+
         // 上限 50 秒：常見 MCP client 的單次工具呼叫逾時約 60 秒，超過的話 client 先報錯、
         // server 還在等，agent 看到的是工具壞掉而不是空結果。
         // (since_at, since_sequence) 是 DiagnosticCursor 的線上契約形狀：參數必須維持兩個
@@ -104,11 +125,11 @@ public sealed class TestCycleTools(
         type = ToolGuard.OneOf(type, nameof(type), "error", "warning", "diagnostic", "loaded_mods", "performance");
         var since = new DiagnosticCursor(since_at, since_sequence);
         var deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(wait_seconds, 0, 50));
-        var records = Filter(diagnostics.ReadSince(since), type);
+        var records = Filter(diagnostics?.ReadSince(since) ?? [], type);
 
         // 沒有新東西就等：daemon 是另一個行程寫檔，這裡只能輪詢，但把輪詢
         // 留在 server 端，agent 的一次呼叫就抵過原本十次「問了又沒有」。
-        while (records.Count == 0 && DateTimeOffset.UtcNow < deadline)
+        while (records.Count == 0 && diagnostics is not null && DateTimeOffset.UtcNow < deadline)
         {
             await Task.Delay(500, cancellationToken).ConfigureAwait(false);
             records = Filter(diagnostics.ReadSince(since), type);
@@ -125,7 +146,7 @@ public sealed class TestCycleTools(
         // 也不受保留容量上限影響。數「保留中的紀錄」是錯的——crash loop 會在幾秒內
         // 塞滿 200 筆並開始淘汰，輪詢中的 agent 會看到數字從 500 掉回 180、甚至掉到 0，
         // 然後據此下「測試無錯誤」的結論。
-        var totals = diagnostics.Totals;
+        var totals = diagnostics?.Totals ?? new DiagnosticTotals();
 
         return new ListDiagnosticsResult
         {
@@ -176,7 +197,10 @@ public sealed class TestCycleTools(
         SkippedLoadAfter = session.SkippedLoadAfter,
         Warnings = session.Warnings,
         SaveData = session.SaveData,
-        PlayerLog = session.PlayerLog,
+        // Bridge 把 log 換到場次專屬檔案之後，共用的 Player.log 已經不是這一場的了。
+        PlayerLog = session.SaveData is not null && File.Exists(PlayerLogTailer.RedirectedLogPath(session.SaveData))
+            ? PlayerLogTailer.RedirectedLogPath(session.SaveData)
+            : session.PlayerLog,
         BridgePort = session.BridgePort,
         BridgeState = session.Bridge?.State,
         BridgeOrigin = session.Bridge?.Origin,

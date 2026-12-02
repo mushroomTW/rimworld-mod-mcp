@@ -3,7 +3,6 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using RimWorldModMcp.Core.Paths;
 
 namespace RimWorldModMcp.Diagnostics;
 
@@ -14,16 +13,20 @@ namespace RimWorldModMcp.Diagnostics;
 /// 協定是 NDJSON over TCP，只綁 127.0.0.1。每一行必須帶正確的 token，
 /// 那個 token 是每次測試場次隨機產生、透過環境變數注入遊戲的。
 /// </para>
+/// <para>
+/// 多個場次可以同時進行，daemon 由它們共用：token 同時用來認出連線屬於哪個場次，
+/// 診斷與遊戲狀態寫進該場次自己的目錄。
+/// </para>
 /// </summary>
 public sealed class DaemonListener(
-    StoreDirectories store,
     int bridgePort,
-    DiagnosticStore diagnostics,
-    TestSessionStore sessions,
+    TestSessionRegistry registry,
     DaemonRecordStore records,
-    GameStateStore gameState,
     TimeSpan? readTimeout = null)
 {
+    /// <summary>一條連線綁定的場次：第一行通過驗證時決定，之後每行都必須帶同一個 token。</summary>
+    internal sealed record SessionBinding(string Token, string RunId, DiagnosticStore Diagnostics, GameStateStore GameState);
+
     /// <summary>只接受這些訊息類型，其餘一律丟棄。</summary>
     private static readonly HashSet<string> AcceptedTypes = new(StringComparer.Ordinal)
     {
@@ -64,8 +67,7 @@ public sealed class DaemonListener(
     {
         // 日誌監看必須獨立於 TCP 綁定：埠被佔用時仍要收集 Player.log，
         // 否則 Bridge 與 Player.log 診斷會同時遺失（F02）。
-        var tailer = new PlayerLogTailer(sessions, diagnostics);
-        var tailing = tailer.RunAsync(cancellationToken);
+        var tailing = SuperviseTailersAsync(cancellationToken);
 
         TcpListener? listener = null;
 
@@ -140,14 +142,9 @@ public sealed class DaemonListener(
 
             try
             {
-                // token 在每個連線建立時讀一次。Bridge 是單一長連線，但它跟遊戲
-                // 行程同生共死，而場次一定伴隨新的遊戲行程，所以新場次的 token
-                // 必然在新連線上生效。
-                var expected = ReadToken();
-
-                // run_id 同理：連線與遊戲行程同生共死，一條連線只屬於一個場次。
-                // 每行都讀一次狀態檔的話，錯誤風暴時就是每行一次磁碟讀取。
-                var runId = sessions.Read().RunId;
+                // 連線與遊戲行程同生共死，一條連線只屬於一個場次：第一行通過驗證時
+                // 依 token 找出場次並綁定，之後不再逐行查目錄——錯誤風暴時那是每行一次磁碟讀取。
+                SessionBinding? binding = null;
 
                 using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeoutSource.CancelAfter(_readTimeout);
@@ -157,7 +154,7 @@ public sealed class DaemonListener(
                     // 處理期間暫停計時：寫診斷檔在負載下可能很慢，算進閒置的話
                     // 計時會在處理途中到期，下一次讀取直接被取消而切斷連線。
                     timeoutSource.CancelAfter(Timeout.InfiniteTimeSpan);
-                    Accept(line, expected, runId);
+                    binding = Accept(line, binding);
 
                     // 逾時是「閒置」逾時：每收到一行就重新計時。不重設的話，
                     // Bridge 的長連線一到 2 分鐘就被切，切斷後它的第一次寫入
@@ -246,18 +243,12 @@ public sealed class DaemonListener(
         return false;
     }
 
-    /// <summary>以目前場次的 run_id 收下一行。</summary>
-    internal void Accept(string line, string? expectedToken) => Accept(line, expectedToken, sessions.Read().RunId);
-
-    /// <summary>驗證並收下一行 NDJSON。任何一項不通過就安靜丟棄，不中斷連線。</summary>
-    internal void Accept(string line, string? expectedToken, string? runId)
+    /// <summary>
+    /// 驗證並收下一行 NDJSON，回傳連線綁定的場次（尚未綁定時為 null）。
+    /// 任何一項不通過就安靜丟棄，不中斷連線。
+    /// </summary>
+    internal SessionBinding? Accept(string line, SessionBinding? binding)
     {
-        if (string.IsNullOrWhiteSpace(expectedToken))
-        {
-            // 沒有 token 檔就代表沒有進行中的場次，一律拒收。
-            return;
-        }
-
         JsonElement payload;
 
         try
@@ -267,42 +258,54 @@ public sealed class DaemonListener(
         catch (JsonException)
         {
             // 單一壞行不該拖垮整條連線。
-            return;
+            return binding;
         }
 
-        if (payload.ValueKind != JsonValueKind.Object)
+        if (payload.ValueKind != JsonValueKind.Object
+            || !payload.TryGetProperty("token", out var tokenElement)
+            || tokenElement.ValueKind != JsonValueKind.String
+            || tokenElement.GetString() is not { } token)
         {
-            return;
+            return binding;
         }
 
-        if (!payload.TryGetProperty("token", out var token)
-            || token.ValueKind != JsonValueKind.String
-            || !TokenEquals(token.GetString(), expectedToken))
+        if (binding is null)
         {
-            return;
+            // 沒有任何場次持有這個 token（場次已停止、或根本不是我們發的）就拒收。
+            if (registry.FindRunByToken(token) is not { } runId)
+            {
+                return null;
+            }
+
+            binding = new SessionBinding(token, runId, registry.Diagnostics(runId), registry.GameState(runId));
+        }
+        else if (!TokenEquals(token, binding.Token))
+        {
+            return binding;
         }
 
         if (!payload.TryGetProperty("type", out var type)
             || type.ValueKind != JsonValueKind.String
             || type.GetString() is not { } typeText)
         {
-            return;
+            return binding;
         }
 
         if (typeText == GameStateType)
         {
-            HandleGameState(payload, runId);
-            return;
+            HandleGameState(payload, binding);
+            return binding;
         }
 
-        HandleDiagnostic(payload, typeText, runId);
+        HandleDiagnostic(payload, typeText, binding);
+        return binding;
     }
 
-    private void HandleGameState(JsonElement payload, string? runId)
+    private static void HandleGameState(JsonElement payload, SessionBinding binding)
     {
         try
         {
-            gameState.Write(ToGameState(payload, runId));
+            binding.GameState.Write(ToGameState(payload, binding.RunId));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -311,7 +314,7 @@ public sealed class DaemonListener(
         }
     }
 
-    private void HandleDiagnostic(JsonElement payload, string typeText, string? runId)
+    private static void HandleDiagnostic(JsonElement payload, string typeText, SessionBinding binding)
     {
         if (!AcceptedTypes.Contains(typeText))
         {
@@ -327,7 +330,7 @@ public sealed class DaemonListener(
             : string.Empty;
 
         // 只取需要的欄位——token 到此為止，不會進入儲存或回應。
-        diagnostics.Add(typeText, firstLine, text, "bridge", runId);
+        binding.Diagnostics.Add(typeText, firstLine, text, "bridge", binding.RunId);
     }
 
     /// <summary>每個欄位各自容錯：Bridge 版本較舊而少送某個欄位時，其餘欄位仍然可用。</summary>
@@ -371,27 +374,78 @@ public sealed class DaemonListener(
     /// 直接回 false——長度本身不是秘密。
     /// </para>
     /// </summary>
-    private static bool TokenEquals(string? provided, string expected)
-    {
-        if (provided is null)
-        {
-            return false;
-        }
-
-        return CryptographicOperations.FixedTimeEquals(
+    private static bool TokenEquals(string provided, string expected)
+        => CryptographicOperations.FixedTimeEquals(
             Encoding.UTF8.GetBytes(provided),
             Encoding.UTF8.GetBytes(expected));
+
+    /// <summary>
+    /// 每個進行中的場次各跑一個 Player.log 監看器：讀取位置、檔案身分與續行狀態都是場次自己的。
+    /// 場次停止（或目錄被清掉）就收掉它的監看器。
+    /// </summary>
+    private async Task SuperviseTailersAsync(CancellationToken cancellationToken)
+    {
+        var tailers = new Dictionary<string, (CancellationTokenSource Cancel, Task Task)>(StringComparer.Ordinal);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+
+        try
+        {
+            do
+            {
+                var active = registry.ReadAll()
+                    .Where(s => s.State is "starting" or "running" or "needs_cleanup")
+                    .Select(s => s.RunId!)
+                    .ToHashSet(StringComparer.Ordinal);
+
+                foreach (var runId in active.Where(id => !tailers.ContainsKey(id)))
+                {
+                    var cancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    var tailer = new PlayerLogTailer(registry.Sessions(runId), registry.Diagnostics(runId));
+                    tailers[runId] = (cancel, tailer.RunAsync(cancel.Token));
+                }
+
+                foreach (var runId in tailers.Keys.Where(id => !active.Contains(id)).ToList())
+                {
+                    await StopTailerAsync(tailers[runId]).ConfigureAwait(false);
+                    tailers.Remove(runId);
+                }
+            }
+            while (await WaitAsync(timer, cancellationToken).ConfigureAwait(false));
+        }
+        finally
+        {
+            foreach (var entry in tailers.Values)
+            {
+                await StopTailerAsync(entry).ConfigureAwait(false);
+            }
+        }
     }
 
-    private string? ReadToken()
+    private static async Task StopTailerAsync((CancellationTokenSource Cancel, Task Task) entry)
+    {
+        await entry.Cancel.CancelAsync().ConfigureAwait(false);
+
+        try
+        {
+            await entry.Task.ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is OperationCanceledException or IOException)
+        {
+            // 監看器結束時的例外不影響其他場次。
+        }
+
+        entry.Cancel.Dispose();
+    }
+
+    private static async Task<bool> WaitAsync(PeriodicTimer timer, CancellationToken cancellationToken)
     {
         try
         {
-            return File.ReadAllText(store.BridgeTokenFile).Trim();
+            return await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (OperationCanceledException)
         {
-            return null;
+            return false;
         }
     }
 }
