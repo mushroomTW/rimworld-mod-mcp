@@ -12,7 +12,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>rimworld-mod-mcp</ToolCommandName>
     <PackageId>RimWorldModMcp</PackageId>
-    <Version>0.6.0</Version>
+    <Version>0.6.1</Version>
     <Authors>mushroomTW</Authors>
     <Description>本機執行的 RimWorld Mod 開發 MCP server：索引遊戲與 Mod 的 Def 與 C# API、在隔離環境測試與收集診斷。</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
