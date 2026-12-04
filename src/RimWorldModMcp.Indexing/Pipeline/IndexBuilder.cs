@@ -30,6 +30,8 @@ public sealed record IndexBuildResult(
 /// <param name="SymbolCount">已索引的 C# 符號數量。</param>
 /// <param name="SourceIndexed">原始碼反編譯全文索引是否已建立完成。</param>
 /// <param name="SourceIndex">原始碼全文索引的詳細狀態。</param>
+/// <param name="GraphIndexed">遊戲組件的 C# 關係圖是否已建好（與原始碼索引同一個背景任務）。部分組件失敗時仍為 true，原因見 GraphError。</param>
+/// <param name="GraphError">上一次建關係圖時讀不了的組件與原因。</param>
 public sealed record IndexStatus(
     bool Fresh,
     bool Healthy,
@@ -38,7 +40,9 @@ public sealed record IndexStatus(
     long DefCount,
     long SymbolCount,
     bool SourceIndexed,
-    SourceIndexState SourceIndex);
+    SourceIndexState SourceIndex,
+    bool GraphIndexed = false,
+    string? GraphError = null);
 
 /// <summary>
 /// 原始碼全文索引的狀態。只給 SourceIndexed=false 一個布林的話，呼叫端分不出
@@ -89,6 +93,9 @@ public sealed class IndexBuilder(
         SymbolRepository.Clear(connection);
         DefReferenceRepository.Clear(connection);
         SourceFileRepository.Clear(connection);
+
+        // 遊戲組件的邊由背景任務重建（見 SourceIndexer），這裡只清空並清掉建邊進度。
+        CodeEdgeRepository.Clear(connection);
 
         // symbol 與 source_file 是整表清掉，已索引 Mod 的列也一起沒了；
         // stamp 留著的話下一次 Inspect 會誤判已快取，回零符號、零命中。
@@ -157,6 +164,9 @@ public sealed class IndexBuilder(
                     connection,
                     _symbolReader.Read(assembly).Select(s => s with { AssemblyPath = assembly }));
             }
+
+            // Def 的類別綁定要等符號寫完才解析得到 fqn。
+            DefClassBindingAnalyzer.ResolveStored(connection);
 
             // 內容全部就位之後才建全文索引，比逐筆維護快一個數量級。
             DefRepository.RebuildFts(connection);
@@ -248,7 +258,9 @@ public sealed class IndexBuilder(
                 DefRepository.Count(connection),
                 SymbolRepository.Count(connection),
                 IndexMetaRepository.Get(connection, "source_indexed") == "true",
-                SourceIndexState(connection));
+                SourceIndexState(connection),
+                IndexMetaRepository.Get(connection, CodeEdgeRepository.IndexedKey) == "true",
+                IndexMetaRepository.Get(connection, CodeEdgeRepository.ErrorKey) is { Length: > 0 } graphError ? graphError : null);
         }
         catch (SqliteException e) when (SqliteCorruption.IsTransientBusy(e))
         {

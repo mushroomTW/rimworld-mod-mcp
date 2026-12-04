@@ -28,7 +28,7 @@ public sealed partial class ToolContractTests
         [
             "rimworld_status",
             "search_defs", "read_def", "read_symbol", "list_symbols",
-            "search_source", "read_source_file", "find_def_usages",
+            "search_source", "read_source_file", "find_def_usages", "find_code_relations", "find_class_bindings",
             "list_installed_mods",
             "run_test_cycle", "test_status", "stop_test", "list_test_diagnostics",
         ];
@@ -120,6 +120,29 @@ public sealed partial class ToolContractTests
         Assert.False(result.GetProperty("limit_reached").GetBoolean());
     }
 
+    /// <summary>關係圖還沒建好時明確回報 graph_indexed=false，而不是回一個看似「沒有呼叫端」的空結果。</summary>
+    [Test]
+    public async Task CodeRelationsReportTheGraphIsNotBuiltYet()
+    {
+        var result = await _server.CallAsync(
+            "find_code_relations", new Dictionary<string, object?> { ["symbol"] = "Verse.Pawn", ["relation"] = "callers" });
+
+        Assert.False(result.GetProperty("graph_indexed").GetBoolean());
+        Assert.Equal(0, result.GetProperty("total").GetInt32());
+        Assert.False(result.TryGetProperty("symbol", out _));
+    }
+
+    [TestCase(null, null)]
+    [TestCase("  ", "")]
+    [TestCase("CompProperties_Refuelable", "Gun_Revolver")]
+    public async Task ClassBindingsNeedExactlyOneOfClassOrDef(string? className, string? defName)
+    {
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => _server.CallAsync(
+            "find_class_bindings", new Dictionary<string, object?> { ["class_name"] = className, ["def_name"] = defName }));
+
+        Assert.Contains("exactly one of class_name or def_name", error.Message);
+    }
+
     /// <summary>驗證經 MCP 傳輸後的四個旗標及 JSON 型別，避免 SDK 預設值掩蓋缺漏。</summary>
     [Test]
     public async Task EveryToolDeclaresAllFourBooleanHintsMatchingItsBehavior()
@@ -135,6 +158,8 @@ public sealed partial class ToolContractTests
             ["search_source"] = (false, true, true, false),
             ["read_source_file"] = (true, false, true, false),
             ["find_def_usages"] = (false, true, true, false),
+            ["find_code_relations"] = (false, true, true, false),
+            ["find_class_bindings"] = (true, false, true, false),
             ["list_installed_mods"] = (true, false, true, false),
             ["run_test_cycle"] = (false, true, false, true),
             ["test_status"] = (true, false, true, false),

@@ -148,6 +148,89 @@ public sealed class SourceIndexerTests : IDisposable
         Assert.Null(IndexMetaRepository.Get(connection, SourceIndexer.DoneKeyPrefix + "Assembly-CSharp"));
         // 型別層級略過數一律可觀察（成功時為 0）。
         Assert.NotNull(IndexMetaRepository.Get(connection, "source_skipped_types"));
+
+        // 關係圖階段仍算跑完（其餘組件的邊照常可查），但失敗原因要看得到，
+        // 壞掉的組件也不寫完成 stamp，下一輪會重試。
+        Assert.Equal("true", IndexMetaRepository.Get(connection, CodeEdgeRepository.IndexedKey));
+        Assert.Contains("Assembly-CSharp", IndexMetaRepository.Get(connection, CodeEdgeRepository.ErrorKey), StringComparison.Ordinal);
+        Assert.Null(IndexMetaRepository.Get(connection, CodeEdgeRepository.DoneKeyPrefix + "Assembly-CSharp"));
+    }
+
+    /// <summary>把 Assembly-CSharp 換成有呼叫與繼承關係的版本，關係圖才有邊可驗。</summary>
+    private void EmitGameWithEdges()
+    {
+        var managed = Path.Combine(_root, "RimWorld", ManagedRelativePath());
+        SyntheticAssembly.Emit(
+            "namespace Verse { public class Thing { public void Tick() { Helper(); } void Helper() { } } public class Pawn : Thing { } }",
+            "Assembly-CSharp",
+            managed);
+    }
+
+    private static List<EdgeRow> GameEdges(SqliteConnection connection)
+        => CodeEdgeRepository.BySource(connection, ["Verse.Thing.Tick", "Verse.Pawn"], [Metadata.EdgeKinds.Call, Metadata.EdgeKinds.Extends]);
+
+    [Test]
+    public void RunBuildsTheCodeGraphAndMarksItIndexed()
+    {
+        EmitGameWithEdges();
+
+        var progress = _indexer.Run();
+
+        Assert.True(progress.Completed, progress.Error);
+
+        using var connection = _database.Open();
+        Assert.Equal("true", IndexMetaRepository.Get(connection, CodeEdgeRepository.IndexedKey));
+        Assert.NotNull(IndexMetaRepository.Get(connection, CodeEdgeRepository.DoneKeyPrefix + "Assembly-CSharp"));
+        Assert.Contains(new EdgeRow("Assembly-CSharp", "Verse.Thing.Tick", "call", "Verse.Thing.Helper"), GameEdges(connection));
+        Assert.Contains(new EdgeRow("Assembly-CSharp", "Verse.Pawn", "extends", "Verse.Thing"), GameEdges(connection));
+    }
+
+    /// <summary>組件 stamp 沒變就不重讀 IL：續跑時已完成的組件原封不動。</summary>
+    [Test]
+    public void GraphSkipsAssembliesThatWereAlreadyFinished()
+    {
+        EmitGameWithEdges();
+        _indexer.Run();
+
+        using (var connection = _database.Open())
+        {
+            CodeEdgeRepository.DeleteAssembly(connection, "Assembly-CSharp");
+            IndexMetaRepository.Set(connection, CodeEdgeRepository.IndexedKey, "false");
+        }
+
+        _indexer.Run();
+
+        using (var connection = _database.Open())
+        {
+            Assert.Equal("true", IndexMetaRepository.Get(connection, CodeEdgeRepository.IndexedKey));
+            Assert.Empty(GameEdges(connection));
+
+            // 拿掉完成標記才會重建。
+            using var forget = connection.CreateCommand();
+            forget.CommandText = "DELETE FROM index_meta WHERE key = $key;";
+            forget.Parameters.AddWithValue("$key", CodeEdgeRepository.DoneKeyPrefix + "Assembly-CSharp");
+            forget.ExecuteNonQuery();
+        }
+
+        _indexer.Run();
+
+        using var check = _database.Open();
+        Assert.Equal(2, GameEdges(check).Count);
+    }
+
+    /// <summary>重建第一層時清空所有邊與建邊進度，背景任務才會重建關係圖。</summary>
+    [Test]
+    public void ClearAllForgetsTheCodeGraph()
+    {
+        EmitGameWithEdges();
+        _indexer.Run();
+
+        using var connection = _database.Open();
+        IndexBuilder.ClearAll(connection);
+
+        Assert.Equal(0L, CodeEdgeRepository.Count(connection));
+        Assert.Null(IndexMetaRepository.Get(connection, CodeEdgeRepository.IndexedKey));
+        Assert.Null(IndexMetaRepository.Get(connection, CodeEdgeRepository.DoneKeyPrefix + "Assembly-CSharp"));
     }
 
     /// <summary>

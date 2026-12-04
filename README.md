@@ -144,6 +144,8 @@ Templates live in [examples/](examples/): [Claude Code](examples/claude-code.mcp
 | `search_source` | Regex search (.NET syntax, always case-insensitive) over decompiled source: the game by default, or one installed mod with `package_id` (first use decompiles in the background; `indexing=true` means retry shortly). `assembly` (e.g. `1.7/`) restricts a mod search to one version's DLL. Prefer simple literals (`CurTimeSpeed`); `a|b` matches either branch. |
 | `read_source_file` | Read a whole decompiled file (game or mod) by the `assembly` and `file` a search returned, paging by line (`start_line` + `max_bytes`). Check `source_indexed` before trusting empty results. |
 | `find_def_usages` | Find where a Def is referenced: XML cross-references, plus C# code that uses it through `XxxDefOf.<defName>` (searched in decompiled source, so `indexing=true` means retry shortly). Covers the game by default, or one installed mod with `package_id` (its Def XML is scanned on demand). Use it to verify translatable fields before hand-writing `Languages/` XML. |
+| `find_code_relations` | C# code graph built from IL: `callers` (including calls made through the base or interface member a method overrides, marked `via_base`), `callees`, `subtypes` (transitive with `depth`), and `overrides`. Resolves calls text search misses, such as `needs[i].NeedInterval()`. Covers the game by default, or one installed mod with `package_id`. The game graph builds in the background within seconds of an index rebuild (`graph_indexed` in `rimworld_status`). |
+| `find_class_bindings` | Links between Def XML and C# classes (`thingClass`, `<li Class="...">`, `inspectorTabs`…), following `ParentName` inheritance. Give `class_name` to list the Defs using a class, or `def_name` to list a Def's effective classes, including inherited ones. With `package_id`, scans one mod's Defs (own bindings only). |
 
 ### Installed mods
 
@@ -176,7 +178,7 @@ Indexing is deliberately layered so the most useful data is ready first:
 | 2 | Single-member decompilation | Milliseconds, computed on demand by `read_symbol` |
 | 3 | Full-assembly decompiled source, full-text indexed | Minutes, runs in the background |
 
-Once tier 1 completes, Def search, symbol lookup, inheritance chains, and `read_symbol` all work. Only `search_source`, `read_source_file`, and the C# part of `find_def_usages` wait on tier 3.
+Once tier 1 completes, Def search, symbol lookup, inheritance chains, and `read_symbol` all work. Only `search_source`, `read_source_file`, and the C# part of `find_def_usages` wait on tier 3. `find_code_relations` waits only for the code graph, which the same background job builds first, usually within seconds.
 
 ## How test sessions stay isolated
 

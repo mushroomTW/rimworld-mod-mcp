@@ -32,6 +32,7 @@ public sealed class ToolErrorTests
     /// 會回空清單（加上 wait_seconds 還白等 50 秒）、test_status 會阻塞到逾時。
     /// </summary>
     [TestCase("find_def_usages", "source_kind", "xml", "def_name", "Steel")]
+    [TestCase("find_code_relations", "relation", "parents", "symbol", "Verse.Pawn")]
     [TestCase("list_test_diagnostics", "type", "errors", null, null)]
     [TestCase("test_status", "wait_for_state", "Play", null, null)]
     public async Task UnknownEnumValueIsRejectedWithTheValidValues(string tool, string parameter, string value, string? otherName, string? otherValue)

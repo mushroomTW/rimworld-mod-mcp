@@ -144,6 +144,8 @@ macOS 與 Linux 改填下載檔案的絕對路徑。若從原始碼安裝為 dot
 | `search_source` | 以正規表示式（.NET 語法，一律不分大小寫）搜尋反編譯後的原始碼：預設搜遊戲本體，給 `package_id` 則搜一個已安裝的 Mod（首次會在背景反編譯，`indexing=true` 代表稍後再試）。`assembly`（例如 `1.7/`）可只搜 Mod 其中一個版本的 DLL。優先用簡單字面量（`CurTimeSpeed`）；`a|b` 取聯集。 |
 | `read_source_file` | 用搜尋結果回傳的 `assembly` 與 `file` 讀取完整反編譯檔案（遊戲或 Mod），支援以行數分頁（`start_line`＋`max_bytes`）。若查無結果可先確認 `source_indexed` 是否建置完成。 |
 | `find_def_usages` | 找出一個 Def 被引用的位置：XML 交叉引用，以及 C# 中透過 `XxxDefOf.<defName>` 使用它的程式碼（在反編譯原始碼中搜尋，`indexing=true` 表示稍後重試）。預設查遊戲本體，帶 `package_id` 則查某個已安裝的 Mod（它的 Def XML 會當場掃描）。手寫 `Languages/` 翻譯前先用它驗證欄位。 |
+| `find_code_relations` | 從 IL 建出的 C# 關係圖：`callers`（含經由被覆寫的基底或介面成員呼叫的位置，標 `via_base`）、`callees`、`subtypes`（用 `depth` 展開遞移子類別）與 `overrides`。能找到文字搜尋漏掉的呼叫，例如 `needs[i].NeedInterval()`。預設查遊戲本體，帶 `package_id` 則查某個已安裝的 Mod。遊戲的關係圖在索引重建後於背景建立，通常數秒內完成（見 `rimworld_status` 的 `graph_indexed`）。 |
+| `find_class_bindings` | Def XML 與 C# 類別之間的連結（`thingClass`、`<li Class="...">`、`inspectorTabs`…），並沿 `ParentName` 展開繼承。給 `class_name` 列出用到該類別的 Def，給 `def_name` 列出 Def 最終生效的類別（含繼承而來的）。帶 `package_id` 時掃描該 Mod 的 Defs（只含 Def 自己寫的綁定）。 |
 
 ### 已安裝的 Mod
 
@@ -176,7 +178,7 @@ macOS 與 Linux 改填下載檔案的絕對路徑。若從原始碼安裝為 dot
 | 2 | 單一成員反編譯 | 毫秒級，`read_symbol` 隨用隨算 |
 | 3 | 全組件反編譯的原始碼全文索引 | 分鐘級，背景執行 |
 
-第一層完成後，Def 搜尋、符號查詢、繼承鏈與 `read_symbol` 就全部可用；只有 `search_source`、`read_source_file` 與 `find_def_usages` 的 C# 部分需要等第三層。
+第一層完成後，Def 搜尋、符號查詢、繼承鏈與 `read_symbol` 就全部可用；只有 `search_source`、`read_source_file` 與 `find_def_usages` 的 C# 部分需要等第三層。`find_code_relations` 只需等關係圖，它在同一個背景任務中最先建立，通常數秒內完成。
 
 ## 測試場次如何隔離
 

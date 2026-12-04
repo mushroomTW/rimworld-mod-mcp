@@ -405,7 +405,7 @@ public sealed class AssemblySymbolReader
     /// 從 GENERICINST 簽章取出未實例化的型別定義／參考 handle。
     /// 不是泛型實例（或格式不符預期）時回傳 nil。
     /// </summary>
-    private static EntityHandle GenericDefinitionHandle(MetadataReader reader, TypeSpecificationHandle handle)
+    internal static EntityHandle GenericDefinitionHandle(MetadataReader reader, TypeSpecificationHandle handle)
     {
         try
         {

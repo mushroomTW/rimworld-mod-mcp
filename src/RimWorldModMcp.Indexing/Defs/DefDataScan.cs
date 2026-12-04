@@ -99,6 +99,7 @@ internal static class DefDataScan
             Label: node.Element("label")?.Value.Trim() ?? string.Empty,
             Description: node.Element("description")?.Value.Trim() ?? string.Empty,
             FilePath: filePath,
-            Xml: node.ToString(SaveOptions.None));
+            Xml: node.ToString(SaveOptions.None),
+            ClassBindings: DefClassBindingAnalyzer.Collect(node));
     }
 }

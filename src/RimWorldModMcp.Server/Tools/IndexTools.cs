@@ -80,6 +80,8 @@ public sealed class IndexTools(
                     IndexedFiles = status.SourceIndex.IndexedFiles,
                     Error = status.SourceIndex.Error,
                 },
+                GraphIndexed = status.GraphIndexed,
+                GraphError = status.GraphError,
             },
         };
     });
@@ -621,6 +623,169 @@ public sealed class IndexTools(
 
         return (hits.Count >= effectiveLimit, code);
     }
+
+    // 指定 Mod 時與 search_source 相同：首次查詢會在背景索引該 Mod（含關係圖）。
+    [McpServerTool(Name = "find_code_relations", UseStructuredContent = true, ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
+    [Description("C# code graph from IL: callers (incl. calls through overridden base/interface members, via_base), callees, subtypes (transitive with depth), overrides (incl. interface implementations). Game by default; package_id lists one mod's results (triggers background indexing). Ambiguous names return candidates. If indexing=true, retry shortly.")]
+    public FindCodeRelationsResult FindCodeRelations(
+        [Description("Type or member, short or full name (e.g. Verse.Pawn.TickInterval, ThingComp).")]
+        string symbol,
+        [Description("callers | callees | subtypes | overrides.")]
+        string relation,
+        [Description("Hops to expand (1-10); callers/callees/subtypes only.")]
+        int depth = 1,
+        [Description("Keep results whose full name starts with this (e.g. RimWorld.).")]
+        string? @namespace = null,
+        [Description("Installed mod packageId: list that mod's results (game edges are still traversed).")]
+        string? package_id = null,
+        [Description("Results to skip (paging).")]
+        int offset = 0,
+        [Description("Max results (1-500).")]
+        int limit = 100,
+        CancellationToken cancellationToken = default) => Query(() =>
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentException.ThrowIfNullOrWhiteSpace(symbol);
+        ArgumentException.ThrowIfNullOrWhiteSpace(relation);
+
+        var kind = ToolGuard.OneOf(relation, nameof(relation),
+            RelationKinds.Callers, RelationKinds.Callees, RelationKinds.Subtypes, RelationKinds.Overrides)!;
+        var mod = string.IsNullOrWhiteSpace(package_id) ? null : catalog.Find(package_id);
+
+        using var connection = database.Open();
+
+        if (mod is not null)
+        {
+            var state = inspection.EnsureIndexed(mod.PackageId, mod.Path);
+
+            if (!state.Indexed)
+            {
+                return new FindCodeRelationsResult
+                {
+                    Relation = kind, PackageId = mod.PackageId, Results = [], Count = 0, Total = 0,
+                    Indexing = state.Indexing, IndexError = state.Error,
+                };
+            }
+        }
+
+        // Mod 的查詢也要走遊戲本體的邊（基底型別、中間層子類別、基底宣告），遊戲的圖沒建好時結果會不完整。
+        var graphError = IndexMetaRepository.Get(connection, CodeEdgeRepository.ErrorKey) is { Length: > 0 } stored ? stored : null;
+
+        if (IndexMetaRepository.Get(connection, CodeEdgeRepository.IndexedKey) != "true")
+        {
+            return new FindCodeRelationsResult
+            {
+                Relation = kind, PackageId = mod?.PackageId, Results = [], Count = 0, Total = 0, GraphIndexed = false,
+                Indexing = sourceIndexer.Progress.Running,
+                IndexError = graphError ?? sourceIndexer.Progress.Error,
+            };
+        }
+
+        var modPrefix = mod is null ? null : $"mod:{mod.PackageId}:";
+        var result = RelationQueryService.Find(connection, symbol, kind, depth, @namespace, modPrefix);
+        var page = result.Nodes.Skip(Math.Max(offset, 0)).Take(Math.Clamp(limit, 1, 500)).ToList();
+        var shared = page.Count > 0 && page.TrueForAll(n => n.Assembly == page[0].Assembly) ? page[0].Assembly : null;
+
+        return new FindCodeRelationsResult
+        {
+            Symbol = result.Symbol,
+            Relation = kind,
+            PackageId = mod?.PackageId,
+            Assembly = shared,
+            Results = [.. page.Select(n => new RelationEntry
+            {
+                Fqn = n.Fqn,
+                Kind = n.Kind,
+                Depth = n.Depth > 1 ? n.Depth : null,
+                Via = n.Via == result.Symbol ? null : n.Via,
+                ViaBase = n.ViaBase ? true : null,
+                Assembly = shared is null ? n.Assembly : null,
+            })],
+            Count = page.Count,
+            Total = result.Total,
+            LimitReached = Math.Max(offset, 0) + page.Count < result.Total,
+            NodeCapReached = result.NodeCapReached ? true : null,
+            Candidates = result.Candidates.Count > 0 ? result.Candidates : null,
+            // 建圖時讀不了的組件：它們的邊不在結果裡，讓呼叫端知道結果可能不完整。
+            IndexError = graphError,
+        };
+    });
+
+    // 指定 Mod 時直接掃該 Mod 的 Defs XML（不寫入索引）。
+    [McpServerTool(Name = "find_class_bindings", UseStructuredContent = true, ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Def XML <-> C# class links (thingClass, comps/li Class=, inspectorTabs/li...), following ParentName inheritance. Give class_name to list Defs using a class, or def_name to list a Def's effective classes. package_id scans one mod's Defs instead (own bindings only, no inheritance).")]
+    public FindClassBindingsResult FindClassBindings(
+        [Description("C# class, short or full name (e.g. CompProperties_Refuelable).")]
+        string? class_name = null,
+        [Description("defName (or Name of an abstract Def).")]
+        string? def_name = null,
+        [Description("Installed mod packageId to scan instead of the game.")]
+        string? package_id = null,
+        [Description("Include bindings inherited through ParentName (game only).")]
+        bool include_inherited = true,
+        [Description("Results to skip (paging).")]
+        int offset = 0,
+        [Description("Max results (1-500).")]
+        int limit = 100,
+        CancellationToken cancellationToken = default) => Query(() =>
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // 空白字串視同沒給：client 常把沒用到的參數送成 ""。
+        var className = string.IsNullOrWhiteSpace(class_name) ? null : class_name.Trim();
+        var defName = string.IsNullOrWhiteSpace(def_name) ? null : def_name.Trim();
+
+        if ((className is null) == (defName is null))
+        {
+            throw new ArgumentException("Give exactly one of class_name or def_name.");
+        }
+
+        var effectiveLimit = Math.Clamp(limit, 1, 500);
+        var skip = Math.Max(offset, 0);
+        var mod = string.IsNullOrWhiteSpace(package_id) ? null : catalog.Find(package_id);
+        ClassBindingResult result;
+
+        if (mod is not null)
+        {
+            // Mod 的 XML 沒入庫，掃描時就只取需要的筆數（多取一筆判斷是否還有下一頁）。
+            using var connection = database.Open();
+            var rows = className is not null
+                ? ClassBindingQueryService.DefsUsingClassInMod(mod.Path, className, skip + effectiveLimit + 1)
+                : ClassBindingQueryService.ClassesOfDefInMod(connection, mod.Path, defName!);
+            result = new ClassBindingResult(null, rows, false, []);
+        }
+        else
+        {
+            using var connection = database.Open();
+            result = className is not null
+                ? ClassBindingQueryService.DefsUsingClass(connection, className, include_inherited)
+                : ClassBindingQueryService.ClassesOfDef(connection, defName!, include_inherited);
+        }
+
+        var page = result.Rows.Skip(skip).Take(effectiveLimit).ToList();
+
+        return new FindClassBindingsResult
+        {
+            ClassFqn = result.ClassFqn,
+            PackageId = mod?.PackageId,
+            Results = [.. page.Select(r => new ClassBindingEntry
+            {
+                Def = r.Def,
+                DefType = r.DefType,
+                FilePath = r.FilePath,
+                Field = r.Field,
+                ClassName = r.ClassName,
+                ClassFqn = r.ClassFqn == r.ClassName ? null : r.ClassFqn,
+                Line = r.Line,
+                InheritedFrom = r.InheritedFrom,
+            })],
+            Count = page.Count,
+            Total = result.Rows.Count,
+            LimitReached = skip + page.Count < result.Rows.Count,
+            CapReached = result.CapReached ? true : null,
+            Suggestions = result.Candidates.Count > 0 ? result.Candidates : null,
+        };
+    });
 
     /// <summary>find_def_usages 的 C# 部分：原始碼索引的狀態，讓呼叫端分得出「沒有引用」與「還沒建好」。</summary>
     private sealed record CodeSearchStatus(bool SourceIndexed, bool Indexing, string? Error, string? IncompleteReason);

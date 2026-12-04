@@ -2,6 +2,7 @@ using System.Diagnostics;
 using RimWorldModMcp.Core.Locking;
 using RimWorldModMcp.Core.Paths;
 using RimWorldModMcp.Indexing.Decompilation;
+using RimWorldModMcp.Indexing.Metadata;
 using RimWorldModMcp.Indexing.Storage;
 
 namespace RimWorldModMcp.Indexing.Pipeline;
@@ -239,7 +240,15 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
             generation = IndexMetaRepository.Get(connection, GenerationKey);
             context = new IndexingContext(connection, decompiler, generation, stopwatch, cancellationToken);
 
-            foreach (var assembly in GameAssemblyCatalog.Find(paths.ManagedDir))
+            var assemblies = GameAssemblyCatalog.Find(paths.ManagedDir);
+
+            // 關係圖排在反編譯之前：只讀 metadata、幾秒就完成，不必等分鐘級的反編譯才能查呼叫端。
+            if (!TryIndexGraph(context, assemblies))
+            {
+                return Superseded(stopwatch, context.Indexed);
+            }
+
+            foreach (var assembly in assemblies)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -422,6 +431,88 @@ public sealed class SourceIndexer(IndexDatabase database, RimWorldLocator locato
         }
 
         return CommitIfCurrent(context.Connection, context.Generation, c => IndexMetaRepository.Set(c, doneKey, stamp));
+    }
+
+    /// <summary>每個交易寫入的邊數。Assembly-CSharp 有數十萬條邊，一個交易包完會握住寫鎖好幾秒。</summary>
+    private const int EdgeBatchSize = 20_000;
+
+    /// <summary>
+    /// 建立遊戲組件的 C# 關係圖。與反編譯共用世代檢查與完成 stamp 的機制：
+    /// 組件沒變就跳過，重建發生時放棄寫入。回傳 false 代表被另一個行程的重建取代。
+    /// 個別組件讀不了只記進 graph_index_error，不中斷後面的反編譯；graph_indexed 仍標 true——
+    /// 它代表「這一階段跑完了」，其餘組件的邊照常可查，失敗的組件沒寫完成 stamp，下一輪會重試。
+    /// </summary>
+    private static bool TryIndexGraph(IndexingContext context, IReadOnlyList<string> assemblies)
+    {
+        var failures = new List<string>();
+
+        foreach (var assembly in assemblies)
+        {
+            context.CancellationToken.ThrowIfCancellationRequested();
+
+            var name = Path.GetFileNameWithoutExtension(assembly);
+            var stamp = MemberDecompiler.Stamp(assembly);
+            var doneKey = CodeEdgeRepository.DoneKeyPrefix + name;
+
+            if (IndexMetaRepository.Get(context.Connection, doneKey) == stamp)
+            {
+                continue;
+            }
+
+            IReadOnlyCollection<CodeEdge> edges;
+
+            try
+            {
+                edges = IlEdgeReader.Read(assembly);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                failures.Add($"{name}: {e.Message}");
+                continue;
+            }
+
+            var batches = edges.Chunk(EdgeBatchSize).ToList();
+
+            // 先清掉這個組件上一輪寫了一半的邊；完成 stamp 跟最後一批一起提交。
+            if (!CommitIfCurrent(context.Connection, context.Generation, c => CodeEdgeRepository.DeleteAssembly(c, name)))
+            {
+                return false;
+            }
+
+            for (var i = 0; i < batches.Count; i++)
+            {
+                context.CancellationToken.ThrowIfCancellationRequested();
+
+                var batch = batches[i];
+                var last = i == batches.Count - 1;
+
+                if (!CommitIfCurrent(context.Connection, context.Generation, c =>
+                {
+                    CodeEdgeRepository.Insert(c, name, batch);
+
+                    if (last)
+                    {
+                        IndexMetaRepository.Set(c, doneKey, stamp);
+                    }
+                }))
+                {
+                    return false;
+                }
+            }
+
+            if (batches.Count == 0 && !CommitIfCurrent(context.Connection, context.Generation, c => IndexMetaRepository.Set(c, doneKey, stamp)))
+            {
+                return false;
+            }
+        }
+
+        var error = failures.Count == 0 ? null : $"Some assemblies could not be read for the code graph: {string.Join("; ", failures)}";
+
+        return CommitIfCurrent(context.Connection, context.Generation, c =>
+        {
+            IndexMetaRepository.Set(c, CodeEdgeRepository.IndexedKey, "true");
+            IndexMetaRepository.Set(c, CodeEdgeRepository.ErrorKey, error ?? string.Empty);
+        });
     }
 
     private static int WriteIfCurrent(

@@ -9,7 +9,7 @@ public static class IndexSchema
     /// 結構版本。與資料庫裡的 user_version 不符時整個丟掉重建——
     /// 索引全部是衍生資料，重建不會損失任何使用者內容，所以不需要 migration 機制。
     /// </summary>
-    public const int Version = 3;
+    public const int Version = 4;
 
     private const string Ddl = """
         CREATE TABLE IF NOT EXISTS def (
@@ -36,6 +36,26 @@ public static class IndexSchema
         -- 抽象 Def 的引用（ParentName）要靠 inherit_name 收斂，見 DefReferenceRepository.ResolveCandidates。
         CREATE INDEX IF NOT EXISTS idx_def_inherit ON def(inherit_name);
         CREATE INDEX IF NOT EXISTS idx_def_type ON def(def_type);
+        -- 往下找繼承某個抽象 Def 的子 Def（find_class_bindings 的繼承展開）。
+        CREATE INDEX IF NOT EXISTS idx_def_parent ON def(parent_name);
+
+        -- Def XML 指向的 C# 類別（thingClass、comps/li@Class…）。只存 Def 自己寫的，
+        -- ParentName 繼承在查詢時沿 def.xml 展開——清單重設（Inherit="False"）等規則
+        -- 要看完整 XML 才判斷得了。
+        CREATE TABLE IF NOT EXISTS def_class_binding (
+          def_id     INTEGER NOT NULL,
+          -- 元素路徑，例如 'thingClass'、'comps/li@Class'
+          field      TEXT NOT NULL,
+          -- XML 原文
+          class_name TEXT NOT NULL,
+          -- 解析到的 symbol.fqn；解析不到（Mod 類別、拼錯）為 NULL
+          class_fqn  TEXT,
+          line       INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_binding_def ON def_class_binding(def_id);
+        CREATE INDEX IF NOT EXISTS idx_binding_fqn ON def_class_binding(class_fqn);
+        CREATE INDEX IF NOT EXISTS idx_binding_name ON def_class_binding(class_name);
 
         CREATE TABLE IF NOT EXISTS symbol (
           id             INTEGER PRIMARY KEY,
@@ -94,6 +114,28 @@ public static class IndexSchema
           confidence  TEXT NOT NULL,
           PRIMARY KEY(def_name, file_path, line, source_kind)
         );
+
+        -- C# 關係圖的節點名稱：去掉泛型參數的「圖鍵」（Verse.ThingOwner.TryAdd）。
+        -- 跨組件的引用只知道名稱與 arity，查詢時把 symbol.fqn 用同樣規則正規化後比對。
+        -- 邊只存整數 id：遊戲本體約 56 萬條邊，名稱直接存在邊上（含兩個索引各一份）會多出 200 MB 以上。
+        CREATE TABLE IF NOT EXISTS graph_node (
+          id   INTEGER PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE
+        );
+
+        -- C# 關係圖的邊，由 IL 擷取（見 IlEdgeReader）。每個（來源, 種類, 目標）只存一列。
+        CREATE TABLE IF NOT EXISTS code_edge (
+          -- 來源組件鍵（遊戲檔名或 mod:<pkg>:<path>），刪 Mod 時用
+          assembly TEXT NOT NULL,
+          src      INTEGER NOT NULL,
+          -- call | newobj | field_read | field_write | ldftn | extends | implements | overrides
+          kind     TEXT NOT NULL,
+          dst      INTEGER NOT NULL,
+          PRIMARY KEY (assembly, src, kind, dst)
+        ) WITHOUT ROWID;
+
+        CREATE INDEX IF NOT EXISTS idx_edge_dst ON code_edge(dst, kind);
+        CREATE INDEX IF NOT EXISTS idx_edge_src ON code_edge(src, kind);
 
         -- 索引建立當下的來源指紋與統計，取代舊版另外存的 meta.json。
         CREATE TABLE IF NOT EXISTS index_meta (

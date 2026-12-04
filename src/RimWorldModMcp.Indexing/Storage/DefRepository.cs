@@ -29,6 +29,7 @@ public static class DefRepository
         // 先清內容表，再叫 FTS 從（現已為空的）內容表重建整個索引。
         // 這比「先刪 def_fts 再刪 def」更不容易寫錯，結果等價。
         command.CommandText = """
+            DELETE FROM def_class_binding;
             DELETE FROM def;
             INSERT INTO def_fts(def_fts) VALUES('rebuild');
             """;
@@ -63,6 +64,20 @@ public static class DefRepository
         var path = insertDef.CreateParameter("$path");
         var xml = insertDef.CreateParameter("$xml");
 
+        // 類別綁定掛在 def.id 上；解析成 symbol.fqn 要等符號寫完（DefClassBindingAnalyzer.ResolveStored）。
+        using var lastId = connection.CreateCommand();
+        lastId.CommandText = "SELECT last_insert_rowid();";
+
+        using var insertBinding = connection.CreateCommand();
+        insertBinding.CommandText = """
+            INSERT INTO def_class_binding (def_id, field, class_name, line)
+            VALUES ($def, $field, $class, $line);
+            """;
+        var defId = insertBinding.CreateParameter("$def");
+        var field = insertBinding.CreateParameter("$field");
+        var className = insertBinding.CreateParameter("$class");
+        var line = insertBinding.CreateParameter("$line");
+
         var count = 0;
 
         foreach (var def in defs)
@@ -80,6 +95,22 @@ public static class DefRepository
 
             insertDef.ExecuteNonQuery();
             count++;
+
+            if (def.ClassBindings is not { Count: > 0 } bindings)
+            {
+                continue;
+            }
+
+            // 先記下 def 的 rowid：插入綁定列本身也會改掉 last_insert_rowid()。
+            defId.Value = (long)lastId.ExecuteScalar()!;
+
+            foreach (var binding in bindings)
+            {
+                field.Value = binding.Field;
+                className.Value = binding.ClassName;
+                line.Value = binding.Line;
+                insertBinding.ExecuteNonQuery();
+            }
         }
 
         return count;

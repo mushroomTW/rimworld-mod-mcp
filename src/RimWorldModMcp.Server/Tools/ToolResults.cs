@@ -75,6 +75,17 @@ public sealed record IndexStatusPayload
     /// <summary>Why source_indexed is false: still running, failed with error, or never started (neither).</summary>
     [JsonPropertyName("source_index")]
     public required SourceIndexPayload SourceIndex { get; init; }
+
+    /// <summary>
+    /// Whether the game's C# code graph (find_code_relations) is built. It builds first in the same
+    /// background job as the source index, usually within seconds.
+    /// </summary>
+    [JsonPropertyName("graph_indexed")]
+    public required bool GraphIndexed { get; init; }
+
+    /// <summary>Why the code graph could not be built.</summary>
+    [JsonPropertyName("graph_error")]
+    public string? GraphError { get; init; }
 }
 
 /// <summary>Progress of the background source index.</summary>
@@ -429,4 +440,150 @@ public sealed record DefUsageHit
     /// <summary>Only present as heuristic (string-match guess); absent means exact (structured source).</summary>
     [JsonPropertyName("confidence")]
     public string? Confidence { get; init; }
+}
+
+/// <summary>Code graph query result.</summary>
+public sealed record FindCodeRelationsResult
+{
+    /// <summary>The resolved graph node (full name without generic arguments; overloads share one node). Absent when the name was unknown or ambiguous.</summary>
+    [JsonPropertyName("symbol")]
+    public string? Symbol { get; init; }
+
+    [JsonPropertyName("relation")]
+    public required string Relation { get; init; }
+
+    /// <summary>The mod whose results are listed; absent for the game.</summary>
+    [JsonPropertyName("package_id")]
+    public string? PackageId { get; init; }
+
+    /// <summary>The assembly shared by every result; omitted when results span several (each then carries its own).</summary>
+    [JsonPropertyName("assembly")]
+    public string? Assembly { get; init; }
+
+    [JsonPropertyName("results")]
+    public required IReadOnlyList<RelationEntry> Results { get; init; }
+
+    /// <summary>Results on this page.</summary>
+    [JsonPropertyName("count")]
+    public required int Count { get; init; }
+
+    /// <summary>Results across all pages.</summary>
+    [JsonPropertyName("total")]
+    public required int Total { get; init; }
+
+    /// <summary>True when more results follow; call again with offset = offset + count.</summary>
+    [JsonPropertyName("limit_reached")]
+    public bool LimitReached { get; init; }
+
+    /// <summary>True when the traversal stopped at the node cap; lower depth or add namespace.</summary>
+    [JsonPropertyName("node_cap_reached")]
+    public bool? NodeCapReached { get; init; }
+
+    /// <summary>Unknown or ambiguous symbol: full names to retry with.</summary>
+    [JsonPropertyName("candidates")]
+    public IReadOnlyList<string>? Candidates { get; init; }
+
+    /// <summary>Game only: false while the code graph is not built yet (results are then empty).</summary>
+    [JsonPropertyName("graph_indexed")]
+    public bool? GraphIndexed { get; init; }
+
+    /// <summary>True while the graph (game) or the mod index is still building; retry shortly.</summary>
+    [JsonPropertyName("indexing")]
+    public bool? Indexing { get; init; }
+
+    /// <summary>Why indexing failed; with results present, the assemblies whose edges are missing.</summary>
+    [JsonPropertyName("index_error")]
+    public string? IndexError { get; init; }
+}
+
+/// <summary>One related member or type.</summary>
+public sealed record RelationEntry
+{
+    [JsonPropertyName("fqn")]
+    public required string Fqn { get; init; }
+
+    /// <summary>Edge kind: call, newobj, field_read, field_write, ldftn, extends, implements, overrides.</summary>
+    [JsonPropertyName("kind")]
+    public required string Kind { get; init; }
+
+    /// <summary>Hops from the queried symbol; omitted for direct (1).</summary>
+    [JsonPropertyName("depth")]
+    public int? Depth { get; init; }
+
+    /// <summary>The node this one connects through; omitted when it is the queried symbol.</summary>
+    [JsonPropertyName("via")]
+    public string? Via { get; init; }
+
+    /// <summary>True when it calls a base or interface member the symbol overrides (virtual dispatch may reach the symbol).</summary>
+    [JsonPropertyName("via_base")]
+    public bool? ViaBase { get; init; }
+
+    [JsonPropertyName("assembly")]
+    public string? Assembly { get; init; }
+}
+
+/// <summary>Def XML to C# class binding result.</summary>
+public sealed record FindClassBindingsResult
+{
+    /// <summary>The queried class resolved to a game type; absent when unresolved (e.g. a mod class) or when querying by def_name.</summary>
+    [JsonPropertyName("class_fqn")]
+    public string? ClassFqn { get; init; }
+
+    [JsonPropertyName("package_id")]
+    public string? PackageId { get; init; }
+
+    [JsonPropertyName("results")]
+    public required IReadOnlyList<ClassBindingEntry> Results { get; init; }
+
+    [JsonPropertyName("count")]
+    public required int Count { get; init; }
+
+    [JsonPropertyName("total")]
+    public required int Total { get; init; }
+
+    /// <summary>True when more results follow; call again with offset = offset + count.</summary>
+    [JsonPropertyName("limit_reached")]
+    public bool LimitReached { get; init; }
+
+    /// <summary>True when inheritance expansion stopped at the descendant cap.</summary>
+    [JsonPropertyName("cap_reached")]
+    public bool? CapReached { get; init; }
+
+    /// <summary>Nothing found: similar names to retry with.</summary>
+    [JsonPropertyName("suggestions")]
+    public IReadOnlyList<string>? Suggestions { get; init; }
+}
+
+/// <summary>One place a Def binds a C# class.</summary>
+public sealed record ClassBindingEntry
+{
+    /// <summary>defName, or the Name attribute of an abstract Def.</summary>
+    [JsonPropertyName("def")]
+    public required string Def { get; init; }
+
+    [JsonPropertyName("def_type")]
+    public required string DefType { get; init; }
+
+    [JsonPropertyName("file_path")]
+    public required string FilePath { get; init; }
+
+    /// <summary>Element path inside the Def, e.g. thingClass, comps/li@Class, inspectorTabs/li.</summary>
+    [JsonPropertyName("field")]
+    public required string Field { get; init; }
+
+    /// <summary>The class name as written in XML.</summary>
+    [JsonPropertyName("class_name")]
+    public required string ClassName { get; init; }
+
+    /// <summary>Resolved game type; omitted when unresolved or equal to class_name.</summary>
+    [JsonPropertyName("class_fqn")]
+    public string? ClassFqn { get; init; }
+
+    /// <summary>Line in file_path; omitted when inherited (read the ancestor Def instead).</summary>
+    [JsonPropertyName("line")]
+    public int? Line { get; init; }
+
+    /// <summary>The ancestor Def (via ParentName) this binding is inherited from; omitted when the Def writes it itself.</summary>
+    [JsonPropertyName("inherited_from")]
+    public string? InheritedFrom { get; init; }
 }

@@ -105,6 +105,27 @@ public sealed class ModInspectionServiceTests : IDisposable
             assemblies.Select(a => a.Key).Order().ToArray());
     }
 
+    /// <summary>Mod 的關係圖跟著符號一起寫入，Forget 時一起清掉。</summary>
+    [Test]
+    public void CodeEdgesAreWrittenWithTheModAndForgottenWithIt()
+    {
+        var modPath = Path.Combine(_root, "graph-mod");
+        SyntheticAssembly.Emit(
+            "namespace G { public class A { public void Run() { Step(); } void Step() { } } }",
+            "Graph",
+            Path.Combine(modPath, "Assemblies"));
+
+        _service.Inspect("graph.pkg", modPath);
+
+        using var connection = _database.Open();
+        var edges = CodeEdgeRepository.BySource(connection, ["G.A.Run"], [Metadata.EdgeKinds.Call]);
+        Assert.Contains(new EdgeRow("mod:graph.pkg:Assemblies/Graph.dll", "G.A.Run", "call", "G.A.Step"), edges);
+
+        _service.Forget("graph.pkg");
+
+        Assert.Empty(CodeEdgeRepository.BySource(connection, ["G.A.Run"], [Metadata.EdgeKinds.Call]));
+    }
+
     [Test]
     public void LockNameIsPerPackageAndFilesystemSafe()
     {

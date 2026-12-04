@@ -78,10 +78,11 @@ public sealed class IndexAutoRebuild(
                 _retriedSourceError = false;
                 sourceIndexer.StartInBackground();
             }
-            else if (!status.SourceIndexed && !status.SourceIndex.Running
-                && (status.SourceIndex.Error is null || !_retriedSourceError))
+            else if ((!status.SourceIndexed || !status.GraphIndexed) && !status.SourceIndex.Running
+                && ((status.SourceIndex.Error is null && status.GraphError is null) || !_retriedSourceError))
             {
-                _retriedSourceError |= status.SourceIndex.Error is not null;
+                // 關係圖與原始碼索引是同一個背景任務：任一層沒建好就啟動，已完成的組件會靠 stamp 跳過。
+                _retriedSourceError |= status.SourceIndex.Error is not null || status.GraphError is not null;
                 sourceIndexer.StartInBackground();
             }
 

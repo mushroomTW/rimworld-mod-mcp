@@ -188,7 +188,7 @@ public static class DefReferenceAnalyzer
         return found;
     }
 
-    private static XElement? TryLoadDefsRoot(string file, string defName)
+    internal static XElement? TryLoadDefsRoot(string file, string defName)
     {
         try
         {

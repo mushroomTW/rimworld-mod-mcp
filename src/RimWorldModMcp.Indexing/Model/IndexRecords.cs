@@ -11,7 +11,16 @@ public sealed record DefRecord(
     string Label,
     string Description,
     string FilePath,
-    string Xml);
+    string Xml,
+    IReadOnlyList<DefClassBinding>? ClassBindings = null);
+
+/// <summary>
+/// Def XML 裡指向 C# 類別的一處寫法。<paramref name="Field"/> 是從 Def 往下的元素路徑
+/// （thingClass、comps/li@Class、inspectorTabs/li）。路徑以 Class 結尾的（Class 屬性、
+/// xxxClass 標籤）本身就是類別欄位，解析不到也保留；其餘（li、xxxType）只在名稱
+/// 解析得到 C# 型別時才算綁定。
+/// </summary>
+public sealed record DefClassBinding(string Field, string ClassName, int Line);
 
 /// <summary>Def 查詢結果（不含完整 XML，除非明確要求）。</summary>
 public sealed record DefHit

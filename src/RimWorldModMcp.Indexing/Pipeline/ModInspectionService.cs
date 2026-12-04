@@ -35,6 +35,9 @@ public sealed record ModSearchResult(
     bool BudgetExceeded = false,
     string? IncompleteReason = null);
 
+/// <summary>Mod 索引狀態，見 <see cref="ModInspectionService.EnsureIndexed"/>。</summary>
+public sealed record ModIndexState(bool Indexed, bool Indexing, string? Error);
+
 /// <summary>
 /// 按需檢視已安裝 Mod 的組件。
 ///
@@ -152,6 +155,19 @@ public sealed class ModInspectionService(
                 assemblyError = $"Could not read .NET metadata: {e.Message}";
             }
 
+            IReadOnlyCollection<CodeEdge> edges;
+
+            try
+            {
+                edges = symbols.Count == 0 ? [] : IlEdgeReader.Read(assembly);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                // 符號讀得到、IL 卻壞掉（混淆器）時只少關係圖，不讓整個組件失敗。
+                edges = [];
+                assemblyError ??= $"Could not read IL for the code graph: {e.Message}";
+            }
+
             var sources = decompiler
                 .DecompileAll(assembly, onUnavailable: reason => assemblyError ??= reason, cancellationToken: _shutdown.Token)
                 .ToList();
@@ -172,6 +188,7 @@ public sealed class ModInspectionService(
 
             SymbolRepository.Insert(connection, symbols);
             SourceFileRepository.InsertBatch(connection, key, sources);
+            CodeEdgeRepository.Insert(connection, key, edges);
 
             // 無法載入的組件仍然寫入 stamp：否則 IsIndexed 永遠回 false，
             // 每次 search_source 都會重新反編譯這個 Mod 的其餘組件（分鐘級）。
@@ -204,31 +221,11 @@ public sealed class ModInspectionService(
     public ModSearchResult TrySearchSource(
         string packageId, string modPath, string pattern, int limit, string? assemblyFilter = null)
     {
-        var assemblies = FindAssemblies(modPath);
+        var state = EnsureIndexed(packageId, modPath);
 
-        if (assemblies.Count == 0)
+        if (!state.Indexed)
         {
-            // XML-only Mod：沒東西可索引，回 false 讓呼叫端知道零命中的原因。
-            return new ModSearchResult([], SourceIndexed: false, Indexing: false, Error: null);
-        }
-
-        if (!IsIndexed(packageId, modPath, assemblies) || HasStaleAssemblies(packageId, modPath, assemblies))
-        {
-            if (_indexErrors.TryGetValue(packageId, out var failure))
-            {
-                // 上一次已經失敗而組件沒變：不自動重跑數分鐘的反編譯，否則 agent 每次輪詢都
-                // 觸發一次必定失敗的工作。組件變了才重試。
-                if (failure.AssemblyStamps == Stamps(assemblies))
-                {
-                    return new ModSearchResult([], SourceIndexed: false, Indexing: false, Error: failure.Message);
-                }
-
-                _indexErrors.TryRemove(packageId, out _);
-            }
-
-            var running = StartIndexing(packageId, modPath);
-
-            return new ModSearchResult([], SourceIndexed: false, Indexing: running, Error: null);
+            return new ModSearchResult([], SourceIndexed: false, Indexing: state.Indexing, Error: state.Error);
         }
 
         using var connection = database.Open();
@@ -244,6 +241,40 @@ public sealed class ModInspectionService(
             Error: null,
             search.BudgetExceeded,
             search.IncompleteReason);
+    }
+
+    /// <summary>
+    /// 確認 Mod 的組件都已索引（符號、原始碼、關係圖）；沒有就在背景啟動索引並立刻返回。
+    /// <see cref="ModIndexState.Indexed"/> 為 false 時呼叫端應回報 indexing／error 而不是空結果。
+    /// XML-only Mod 沒有組件可索引，回 Indexed=false、Indexing=false。
+    /// </summary>
+    public ModIndexState EnsureIndexed(string packageId, string modPath)
+    {
+        var assemblies = FindAssemblies(modPath);
+
+        if (assemblies.Count == 0)
+        {
+            return new ModIndexState(Indexed: false, Indexing: false, Error: null);
+        }
+
+        if (IsIndexed(packageId, modPath, assemblies) && !HasStaleAssemblies(packageId, modPath, assemblies))
+        {
+            return new ModIndexState(Indexed: true, Indexing: false, Error: null);
+        }
+
+        if (_indexErrors.TryGetValue(packageId, out var failure))
+        {
+            // 上一次已經失敗而組件沒變：不自動重跑數分鐘的反編譯，否則 agent 每次輪詢都
+            // 觸發一次必定失敗的工作。組件變了才重試。
+            if (failure.AssemblyStamps == Stamps(assemblies))
+            {
+                return new ModIndexState(Indexed: false, Indexing: false, Error: failure.Message);
+            }
+
+            _indexErrors.TryRemove(packageId, out _);
+        }
+
+        return new ModIndexState(Indexed: false, Indexing: StartIndexing(packageId, modPath), Error: null);
     }
 
     /// <summary>
@@ -400,6 +431,7 @@ public sealed class ModInspectionService(
         // 那是無條件全刪，會把 Core 加所有 DLC 的反編譯結果一併炸掉，
         // 使用者得付出重跑幾分鐘全文索引的代價。
         SourceFileRepository.DeleteWhereAssemblyLike(connection, like);
+        CodeEdgeRepository.DeleteWhereAssemblyLike(connection, like);
 
         using (var command = connection.CreateCommand())
         {
@@ -577,6 +609,7 @@ public sealed class ModInspectionService(
     {
         // source_file 的刪除必須同步 FTS 索引項，並使用精確比對走索引且維持大小寫一致。
         SourceFileRepository.DeleteAssembly(connection, key);
+        CodeEdgeRepository.DeleteAssembly(connection, key);
 
         using var command = connection.CreateCommand();
         command.CommandText = "DELETE FROM symbol WHERE assembly = $key;";
