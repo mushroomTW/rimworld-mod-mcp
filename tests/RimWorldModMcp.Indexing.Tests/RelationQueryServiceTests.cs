@@ -216,6 +216,9 @@ public sealed class RelationQueryServiceTests : IDisposable
 
         Assert.Null(Find("NoSuchThing", RelationKinds.Callers).Symbol);
 
+        // 型別短名同時命中它的建構子時，取型別本身而不是當成歧義。
+        Assert.Equal("Verse.Need_Food", Find("Need_Food", RelationKinds.Subtypes).Symbol);
+
         // 只有子字串相符時不能直接當成答案，只能當建議。
         var partial = Find("Verse.Corpse.Kil", RelationKinds.Callers);
         Assert.Null(partial.Symbol);

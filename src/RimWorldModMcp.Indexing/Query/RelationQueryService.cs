@@ -63,6 +63,10 @@ public static class RelationQueryService
             .Distinct()
             .ToList();
 
+        // 建構子的短名就是型別名（Verse.ThingComp.ThingComp），用短名查型別時兩者都會命中；
+        // 同時命中時取型別本身，否則最常見的「ThingComp」反而被當成歧義。
+        keys = [.. keys.Where(k => !keys.Exists(t => t.IsType && k.Key == t.Key + "." + t.Key[(t.Key.LastIndexOf('.') + 1)..]))];
+
         if (keys.Count != 1)
         {
             // 查不到給拼字建議；多個同名（Tick 之類）就列出候選，讓呼叫端用完整名稱再查一次。
